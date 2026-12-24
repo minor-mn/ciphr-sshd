@@ -8,11 +8,11 @@ require "../src/ciphr-sshd"
 # Keep the host key, because clients remember it.
 path = "#{__DIR__}/host.key"
 unless File.exists?(path)
-  File.write(path, Ciphr::P256::PrivateKey.generate.to_slice, perm: 0o600)
+  File.write(path, Ciphr::SSH::HostKey.generate.to_slice, perm: 0o600)
 end
-host_key = Ciphr::P256::PrivateKey.new(File.open(path, &.getb_to_end))
+host_key = Ciphr::SSH::HostKey.new(File.open(path, &.getb_to_end))
 
-allowed = Ciphr::SSHD.parse_public_key(File.read(ARGV[0]? || Path.home / ".ssh/id_ed25519.pub"))
+allowed = Ciphr::SSH::PublicKey.parse(File.read(ARGV[0]? || Path.home / ".ssh/id_ed25519.pub"))
 
 server = Ciphr::SSHD::Server.new(host_key)
 server.authenticate { |_user, key| key == allowed }

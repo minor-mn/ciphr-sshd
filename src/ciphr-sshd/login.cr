@@ -95,7 +95,7 @@ module Ciphr::SSHD
     #
     # The file, and the directories up to the home, must belong to the user or
     # root and must not be writable for others.
-    def self.authorized?(name : String, key : Ed25519::PublicKey, keys_file : String? = nil) : Bool
+    def self.authorized?(name : String, key : SSH::PublicKey, keys_file : String? = nil) : Bool
       return false unless user = find_user(name)
       return false unless possible?(user)
 
@@ -113,8 +113,8 @@ module Ciphr::SSHD
       info = File.info?(keys_file)
       return false unless info && info.file? && info.size <= MAX_KEYS_SIZE
       File.each_line(keys_file) do |line|
-        return true if SSHD.parse_public_key(line) == key
-      rescue ArgumentError
+        return true if SSH::PublicKey.parse(line) == key
+      rescue SSH::InvalidKey
         # A comment, another type or options
       end
       false

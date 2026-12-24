@@ -1,5 +1,5 @@
+require "ciphr-ssh/public_key"
 require "ciphr-ssh/transport"
-require "ciphr-ssh/user_key"
 require "./session"
 
 module Ciphr::SSHD
@@ -8,7 +8,7 @@ module Ciphr::SSHD
   #
   # :nodoc:
   class Connection
-    alias Authenticator = String, Ed25519::PublicKey -> Bool
+    alias Authenticator = String, SSH::PublicKey -> Bool
     alias Handler = Session -> Nil
 
     # Failed authentication requests, as recommended by RFC 4252.
@@ -51,7 +51,7 @@ module Ciphr::SSHD
       @sessions_mutex.synchronize { @sessions.values }.each(&.receive_close)
     end
 
-    private def authenticate : {String, Ed25519::PublicKey}
+    private def authenticate : {String, SSH::PublicKey}
       failures = 0
       loop do
         message = @transport.read
@@ -91,18 +91,18 @@ module Ciphr::SSHD
     # Handles the rest of an authentication request. Returns the key if the user
     # may log in with it, and whether the request was signed. If not, the client
     # has been told to sign.
-    private def check_public_key(user : String, reader : SSH::Reader) : {Ed25519::PublicKey?, Bool}
+    private def check_public_key(user : String, reader : SSH::Reader) : {SSH::PublicKey?, Bool}
       rejected = {nil, false}
       return rejected unless reader.text == "publickey"
 
       signed = reader.bool
       algorithm = reader.text
       blob = reader.string
-      return rejected unless algorithm == SSH::UserKey::TYPE
+      return rejected unless algorithm == SSH::PublicKey::ED25519
 
       key = begin
-        SSH::UserKey.decode(blob)
-      rescue Ed25519::InvalidPublicKey
+        SSH::PublicKey.new(blob)
+      rescue SSH::InvalidKey
         return rejected
       end
 
@@ -118,7 +118,7 @@ module Ciphr::SSHD
           w.string(algorithm)
           w.string(blob)
         end
-        return rejected unless SSH::UserKey.verify(key, message, signature)
+        return rejected unless key.verify(message, signature)
       end
 
       return rejected unless @authenticator.call(user, key)
@@ -132,7 +132,7 @@ module Ciphr::SSHD
       {key, signed}
     end
 
-    private def dispatch(message : Bytes, user : String, key : Ed25519::PublicKey) : Nil
+    private def dispatch(message : Bytes, user : String, key : SSH::PublicKey) : Nil
       reader = SSH::Reader.new(message[1..])
       case message[0]
       when SSH::Message::USERAUTH_REQUEST
@@ -161,7 +161,7 @@ module Ciphr::SSHD
       end
     end
 
-    private def open_channel(reader : SSH::Reader, user : String, key : Ed25519::PublicKey) : Nil
+    private def open_channel(reader : SSH::Reader, user : String, key : SSH::PublicKey) : Nil
       type = reader.text
       peer_id = reader.uint32
       window = reader.uint32

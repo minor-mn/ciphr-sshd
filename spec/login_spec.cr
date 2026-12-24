@@ -7,7 +7,7 @@ private alias Message = Ciphr::SSH::Message
 private USER   = `id -un`.chomp
 private ROOT   = `id -u`.chomp == "0"
 private SIGNER = Ed25519Signer.new(Bytes.new(32, 1_u8))
-private KEY    = Ciphr::Ed25519::PublicKey.new(SIGNER.public_key)
+private KEY    = public_key(SIGNER)
 
 private def key_line(signer = SIGNER) : String
   blob = Ciphr::SSH::Writer.build do |w|
@@ -18,7 +18,7 @@ private def key_line(signer = SIGNER) : String
 end
 
 private def with_login(user = USER, &)
-  server = Ciphr::SSHD::Server.new(Ciphr::P256::PrivateKey.new(Bytes.new(32, 7_u8)))
+  server = Ciphr::SSHD::Server.new(Ciphr::SSH::HostKey.new(Bytes.new(32, 7_u8)))
   server.terminals = true
   server.subsystems = ["sftp"]
   server.authenticate { |_, key| key == KEY }
@@ -207,7 +207,7 @@ describe Ciphr::SSHD::Login do
       stranger = Ed25519Signer.new(Bytes.new(32, 2_u8))
       file = File.tempfile("keys", &.print("# comment\n\nssh-rsa AAAA x\ncommand=\"x\" #{key_line(stranger)}\n#{key_line}\n"))
       Login.authorized?(USER, KEY, file.path).should be_true
-      Login.authorized?(USER, Ciphr::Ed25519::PublicKey.new(stranger.public_key), file.path).should be_false
+      Login.authorized?(USER, public_key(stranger), file.path).should be_false
       Login.authorized?("no-such-user", KEY, file.path).should be_false
       Login.authorized?("", KEY, file.path).should be_false
       Login.authorized?("root", KEY, file.path).should be_false unless ROOT

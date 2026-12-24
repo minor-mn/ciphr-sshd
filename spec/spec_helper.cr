@@ -7,3 +7,10 @@ Ciphr::SSHD::Login.init
 
 require "spec"
 require "./support/*"
+
+def public_key(signer : Ed25519Signer) : Ciphr::SSH::PublicKey
+  Ciphr::SSH::PublicKey.new(Ciphr::SSH::Writer.build do |w|
+    w.string("ssh-ed25519")
+    w.string(signer.public_key)
+  end)
+end

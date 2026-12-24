@@ -1,7 +1,7 @@
 # ciphr-sshd
 
-An SSH server in pure Crystal, built on [ciphr](https://github.com/minor-mn/ciphr)
-and [ciphr-ssh](https://github.com/minor-mn/ciphr-ssh).
+An SSH server in pure Crystal, built on
+[ciphr-ssh](https://github.com/minor-mn/ciphr-ssh).
 It is a program that runs the login shells of the system, and a library to handle
 commands with your own code.
 
@@ -46,11 +46,11 @@ dependencies:
 require "ciphr-sshd"
 
 # Clients remember the host key, so store it: `to_slice` returns its 32 bytes.
-host_key = Ciphr::P256::PrivateKey.new(stored_key)
+host_key = Ciphr::SSH::HostKey.new(stored_key)
 server = Ciphr::SSHD::Server.new(host_key)
 
 # A line of authorized_keys or the content of id_ed25519.pub
-allowed = Ciphr::SSHD.parse_public_key("ssh-ed25519 AAAA... me@example")
+allowed = Ciphr::SSH::PublicKey.parse("ssh-ed25519 AAAA... me@example")
 
 server.authenticate do |user, key|
   user == "me" && key == allowed
@@ -76,7 +76,7 @@ it returns.
 
 ```crystal
 session.user        # => "me"
-session.public_key  # => Ciphr::Ed25519::PublicKey
+session.public_key  # => Ciphr::SSH::PublicKey
 session.command     # => "hello", or nil if the client asked for a shell
 
 session.gets        # a session is an IO: reads the input of the client

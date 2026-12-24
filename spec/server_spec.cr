@@ -1,6 +1,6 @@
 require "./spec_helper"
 
-private HOST_KEY = Ciphr::P256::PrivateKey.new(Bytes.new(32, 7_u8))
+private HOST_KEY = Ciphr::SSH::HostKey.new(Bytes.new(32, 7_u8))
 private SIGNER   = Ed25519Signer.new(Bytes.new(32, 1_u8))
 private STRANGER = Ed25519Signer.new(Bytes.new(32, 2_u8))
 
@@ -21,7 +21,7 @@ end
 # Yields a client that is connected to a server.
 private def with_client(strict = true, key_exchange = "curve25519-sha256", cipher = "aes256-gcm@openssh.com", &)
   server = Ciphr::SSHD::Server.new(HOST_KEY)
-  allowed = Ciphr::Ed25519::PublicKey.new(SIGNER.public_key)
+  allowed = public_key(SIGNER)
   server.authenticate { |user, key| user == "me" && key == allowed }
   server.handle { |session| handle(session) }
 
@@ -251,7 +251,7 @@ describe Ciphr::SSHD::Server do
     it "keeps the host key" do
       with_client do |client|
         client.handshake
-        client.host_key.should eq Ciphr::SSHD::HostKey.new(HOST_KEY).blob
+        client.host_key.should eq HOST_KEY.public_key.blob
       end
     end
 
@@ -381,7 +381,7 @@ describe Ciphr::SSHD::Server do
     it "replaces the keys after a number of bytes" do
       server, socket = UNIXSocket.pair
       socket.read_timeout = 5.seconds
-      transport = Ciphr::SSHD::ServerTransport.new(server, Ciphr::SSHD::HostKey.new(HOST_KEY), rekey_after: 100_000_i64)
+      transport = Ciphr::SSHD::ServerTransport.new(server, HOST_KEY, rekey_after: 100_000_i64)
       connection = Ciphr::SSHD::Connection.new(
         transport,
         Ciphr::SSHD::Connection::Authenticator.new { true },
@@ -398,21 +398,6 @@ describe Ciphr::SSHD::Server do
       end
       client.key_exchanges.should be > 5
       client.close
-    end
-  end
-end
-
-describe "Ciphr::SSHD.parse_public_key" do
-  it "parses a line of authorized_keys" do
-    line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea me@host"
-    key = Ciphr::SSHD.parse_public_key(line)
-    key.to_slice.hexstring.should eq "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-    Ciphr::SSHD.parse_public_key(line.split[0, 2].join(' ')).should eq key
-  end
-
-  it "rejects other lines" do
-    {"", "ssh-ed25519", "ssh-rsa AAAA", "ssh-ed25519 !!!!", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"}.each do |line|
-      expect_raises(ArgumentError) { Ciphr::SSHD.parse_public_key(line) }
     end
   end
 end

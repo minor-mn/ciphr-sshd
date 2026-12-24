@@ -6,7 +6,7 @@ module Ciphr::SSHD
   # An SSH server for clients with Ed25519 keys.
   #
   # ```
-  # server = Ciphr::SSHD::Server.new(host_key) # a Ciphr::P256::PrivateKey
+  # server = Ciphr::SSHD::Server.new(host_key) # a Ciphr::SSH::HostKey
   #
   # server.authenticate do |user, key|
   #   user == "me" && key == my_key
@@ -35,15 +35,14 @@ module Ciphr::SSHD
     property subsystems = [] of String
 
     # Clients remember the public key of *host_key*, so keep it.
-    def initialize(host_key : P256::PrivateKey)
-      @host_key = HostKey.new(host_key)
+    def initialize(@host_key : SSH::HostKey)
     end
 
     # Sets the block that decides whether *user* may log in with a key. The
     # server itself verifies that the client owns the key.
     #
     # The block may be called several times per login.
-    def authenticate(&block : String, Ed25519::PublicKey -> Bool) : Nil
+    def authenticate(&block : String, SSH::PublicKey -> Bool) : Nil
       @authenticator = block
     end
 

@@ -22,9 +22,9 @@ end
 path = host_key_file
 abort "--host-key is required" unless path
 unless File.exists?(path)
-  File.write(path, Ciphr::P256::PrivateKey.generate.to_slice, perm: 0o600)
+  File.write(path, Ciphr::SSH::HostKey.generate.to_slice, perm: 0o600)
 end
-host_key = Ciphr::P256::PrivateKey.new(File.open(path, &.getb_to_end))
+host_key = Ciphr::SSH::HostKey.new(File.open(path, &.getb_to_end))
 
 server = Ciphr::SSHD::Server.new(host_key)
 server.terminals = true

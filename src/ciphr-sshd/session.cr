@@ -1,5 +1,5 @@
-require "ciphr/ed25519/public_key"
 require "ciphr-ssh/data_channel"
+require "ciphr-ssh/public_key"
 
 module Ciphr::SSHD
   # A command or shell that a client has started.
@@ -12,7 +12,7 @@ module Ciphr::SSHD
     getter user : String
 
     # The key that the user authenticated with.
-    getter public_key : Ed25519::PublicKey
+    getter public_key : SSH::PublicKey
 
     # The command from the client, or `nil` if it asked for a shell or a
     # subsystem.
