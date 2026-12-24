@@ -9,7 +9,7 @@ commands with your own code.
 
 ```sh
 shards build --release
-bin/ciphr-sshd --host-key host.key --listen 0.0.0.0 --port 2222
+bin/ciphr-sshd --host-key host.key --port 2222
 ```
 
 Users log in with the Ed25519 keys in their `~/.ssh/authorized_keys`. Lines with

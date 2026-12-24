@@ -7,7 +7,7 @@
 # The options are those of the sshd:
 #
 #   -p, --port PORT           default: 2222
-#   -l, --listen ADDRESS      default: 127.0.0.1
+#   -l, --listen ADDRESS      default: 0.0.0.0
 #   --host-key FILE           created if missing, default: config/ciphr-sshd.host_key
 #   --authorized-keys FILE    default: ~/.ssh/authorized_keys of each user
 #   --log-file FILE           default: logs/ciphr-sshd.log

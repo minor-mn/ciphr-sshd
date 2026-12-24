@@ -4,7 +4,7 @@ require "./ciphr-sshd/login"
 
 Ciphr::SSHD::Login.init
 
-address = "127.0.0.1"
+address = "0.0.0.0"
 port = 2222
 host_key_file = nil
 keys_file = nil
