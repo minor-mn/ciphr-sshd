@@ -1,6 +1,11 @@
 /docs/
 /lib/
 /bin/
+/config/*.host_key
+/logs/*
+!/logs/.keep
+/tmp/*
+!/tmp/.keep
 /.shards/
 *.dwarf
 

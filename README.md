@@ -21,6 +21,9 @@ It is for Linux and macOS.
 here and need no other program. They run through the shell of the user, so all users
 must be able to execute the file `ciphr-sshd`.
 
+With `--log-file FILE`, logins, rejected keys and errors go to a file instead of the
+output. Every 10 MB, it is archived as `FILE.1.gz`, up to `FILE.5.gz`.
+
 Not supported: passwords, PAM, login records (`last`), and forwarding of ports,
 agents and X11.
 
@@ -68,6 +71,18 @@ ssh -p 2222 me@localhost hello
 ```
 
 [examples/hello.cr](examples/hello.cr) is a complete server.
+
+### Logging
+
+The library logs with [log4cr](https://github.com/minor-mn/log4cr), which by default
+shows only errors. To see logins and rejected keys as well:
+
+```crystal
+Log4cr.configure do |config|
+  config.add_appender Log4cr::ConsoleAppender.new("Console", Log4cr::PatternLayout.new("%d %-5p %m%n"))
+  config.root level: Log4cr::Level::INFO, appenders: ["Console"]
+end
+```
 
 ### Sessions
 

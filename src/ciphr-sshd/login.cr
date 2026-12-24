@@ -1,3 +1,4 @@
+require "log4cr"
 require "system/user"
 require "./scp"
 require "./server"
@@ -46,6 +47,8 @@ module Ciphr::SSHD
   # The program must call `Login.init` first. It needs to run as root to log in
   # users other than its own.
   module Login
+    include Log4cr::Loggable
+
     # The first argument of the process that becomes the shell.
     private HELPER = "--ciphr-sshd-login"
 
@@ -104,7 +107,7 @@ module Ciphr::SSHD
         keys_file = File.join(directory, "authorized_keys")
         {user.home_directory, directory, keys_file}.each do |path|
           unless private?(path, user)
-            Log.warn { "Bad owner or permissions of #{path}" } if File.exists?(path)
+            logger.warn("Bad owner or permissions of {}", path) if File.exists?(path)
             return false
           end
         end
@@ -119,7 +122,7 @@ module Ciphr::SSHD
       end
       false
     rescue ex : File::Error
-      Log.warn { "Cannot read the keys of #{name}: #{ex.message}" }
+      logger.warn("Cannot read the keys of {}: {}", name, ex.message)
       false
     end
 

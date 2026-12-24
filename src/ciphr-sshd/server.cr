@@ -1,3 +1,4 @@
+require "log4cr"
 require "socket"
 require "./connection"
 require "./server_transport"
@@ -19,6 +20,8 @@ module Ciphr::SSHD
   # server.listen("127.0.0.1", 2222)
   # ```
   class Server
+    include Log4cr::Loggable
+
     # Time for clients to authenticate.
     LOGIN_TIMEOUT = 2.minutes
 
@@ -68,7 +71,7 @@ module Ciphr::SSHD
           socket = listener.accept? || break
         rescue ex : IO::Error
           # For example too many open files
-          Log.error(exception: ex) { "Cannot accept a connection" }
+          logger.error("Cannot accept a connection", exception: ex)
           sleep 0.1.seconds
           next
         end
@@ -85,7 +88,7 @@ module Ciphr::SSHD
       socket.tcp_nodelay = true
       socket.keepalive = true
       transport = ServerTransport.new(socket, @host_key)
-      connection = Connection.new(transport, authenticator, handler, terminals?, subsystems)
+      connection = Connection.new(transport, authenticator, handler, terminals?, subsystems, peer: socket.remote_address.to_s)
 
       spawn do
         sleep LOGIN_TIMEOUT
@@ -93,7 +96,7 @@ module Ciphr::SSHD
       end
       connection.run
     rescue ex
-      Log.error(exception: ex) { "Connection failed" }
+      logger.error("Connection failed", exception: ex)
       socket.close
     end
   end

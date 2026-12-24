@@ -1,5 +1,6 @@
 require "ciphr-ssh/public_key"
 require "ciphr-ssh/transport"
+require "log4cr"
 require "./session"
 
 module Ciphr::SSHD
@@ -8,6 +9,8 @@ module Ciphr::SSHD
   #
   # :nodoc:
   class Connection
+    include Log4cr::Loggable
+
     alias Authenticator = String, SSH::PublicKey -> Bool
     alias Handler = Session -> Nil
 
@@ -29,25 +32,27 @@ module Ciphr::SSHD
     @sessions_mutex = Mutex.new
     @next_id = 0_u32
 
-    def initialize(@transport : SSH::Transport, @authenticator : Authenticator, @handler : Handler, @terminals : Bool = false, @subsystems : Enumerable(String) = [] of String)
+    def initialize(@transport : SSH::Transport, @authenticator : Authenticator, @handler : Handler, @terminals : Bool = false, @subsystems : Enumerable(String) = [] of String, *, @peer : String = "unknown")
     end
 
     # Returns when the connection ends.
     def run : Nil
       @transport.handshake
       user, key = authenticate
+      logger.info("Accepted {} for {} from {}", key.fingerprint, user.inspect, @peer)
       loop { dispatch(@transport.read, user, key) }
     rescue SSH::Disconnected
     rescue ex : SSH::ProtocolError
-      Log.info { "Protocol error: #{ex.message}" }
+      logger.info("Protocol error from {}: {}", @peer, ex.message)
       begin
         @transport.disconnect(ex.reason, ex.message || "")
       rescue IO::Error
       end
     rescue ex : IO::Error
-      Log.debug { "Connection lost: #{ex.message}" }
+      logger.debug("Connection from {} lost: {}", @peer, ex.message)
     ensure
       @transport.close
+      logger.info("Disconnected {} from {}", user.inspect, @peer) if user
       @sessions_mutex.synchronize { @sessions.values }.each(&.receive_close)
     end
 
@@ -98,7 +103,10 @@ module Ciphr::SSHD
       signed = reader.bool
       algorithm = reader.text
       blob = reader.string
-      return rejected unless algorithm == SSH::PublicKey::ED25519
+      unless algorithm == SSH::PublicKey::ED25519
+        logger.info("Rejected a key of the type {} for {} from {}", algorithm.inspect, user.inspect, @peer)
+        return rejected
+      end
 
       key = begin
         SSH::PublicKey.new(blob)
@@ -118,10 +126,16 @@ module Ciphr::SSHD
           w.string(algorithm)
           w.string(blob)
         end
-        return rejected unless key.verify(message, signature)
+        unless key.verify(message, signature)
+          logger.warn("Wrong signature of {} for {} from {}", key.fingerprint, user.inspect, @peer)
+          return rejected
+        end
       end
 
-      return rejected unless @authenticator.call(user, key)
+      unless @authenticator.call(user, key)
+        logger.info("Rejected {} for {} from {}", key.fingerprint, user.inspect, @peer)
+        return rejected
+      end
 
       unless signed
         @transport.reply(SSH::Writer.build(SSH::Message::USERAUTH_PK_OK) do |w|
@@ -246,10 +260,10 @@ module Ciphr::SSHD
         @handler.call(session)
       rescue ex : IO::Error
         # Usually because the client is gone
-        Log.debug(exception: ex) { "I/O error in a session" }
+        logger.debug("I/O error in a session", exception: ex)
         session.exit_status = 1
       rescue ex
-        Log.error(exception: ex) { "Unhandled exception in a session" }
+        logger.error("Unhandled exception in a session", exception: ex)
         session.exit_status = 1
       end
 

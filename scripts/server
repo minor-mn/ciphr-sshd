@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the sshd and runs it in the background.
+# Updates the dependencies, builds the sshd and runs it in the background.
 #
 #   ./scripts/server start|restart [options]
 #   ./scripts/server stop
@@ -8,20 +8,23 @@
 #
 #   -p, --port PORT           default: 2222
 #   -l, --listen ADDRESS      default: 127.0.0.1
-#   --host-key FILE           created if missing, default: bin/ciphr-sshd.host_key
+#   --host-key FILE           created if missing, default: config/ciphr-sshd.host_key
 #   --authorized-keys FILE    default: ~/.ssh/authorized_keys of each user
+#   --log-file FILE           default: logs/ciphr-sshd.log
 #
 # Without options, those of the last successful start are used again. To go back
-# to the defaults, delete bin/ciphr-sshd.options. The log is in
-# bin/ciphr-sshd.log.
+# to the defaults, delete tmp/ciphr-sshd.options. What the last start printed, and
+# crashes, are in logs/ciphr-sshd.out.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 binary=$root/bin/ciphr-sshd
-pid_file=$binary.pid
-log_file=$binary.log
+host_key_file=$root/config/ciphr-sshd.host_key
+pid_file=$root/tmp/ciphr-sshd.pid
+log_file=$root/logs/ciphr-sshd.log
+output_file=$root/logs/ciphr-sshd.out
 # The directory of the start, for relative paths, and one option per line
-options_file=$binary.options
+options_file=$root/tmp/ciphr-sshd.options
 
 # Prints the process ID if the server is running.
 running() {
@@ -37,7 +40,7 @@ running() {
 build() (
   cd "$root"
   mkdir -p bin
-  [ -d lib ] || shards install
+  shards update
   crystal build --release src/sshd.cr -o "$binary"
 )
 
@@ -55,21 +58,22 @@ start() {
     } <"$options_file"
   fi
 
-  : >"$log_file"
-  # A later --host-key replaces the first one.
-  (cd "$directory" && exec nohup "$binary" --host-key "$binary.host_key" "$@") >>"$log_file" 2>&1 </dev/null &
+  mkdir -p "$root/config" "$root/logs" "$root/tmp"
+  : >"$output_file"
+  # Later options replace the first ones.
+  (cd "$directory" && exec nohup "$binary" --host-key "$host_key_file" --log-file "$log_file" "$@") >>"$output_file" 2>&1 </dev/null &
   pid=$!
-  while ! grep -q '^Listening' "$log_file"; do
+  while ! grep -q '^Listening' "$output_file"; do
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "Failed to start:" >&2
-      cat "$log_file" >&2
+      cat "$output_file" >&2
       return 1
     fi
     sleep 0.1
   done
   echo "$pid" >"$pid_file"
   printf '%s\n' "$directory" "$@" >"$options_file"
-  echo "$(grep '^Listening' "$log_file") (pid $pid${*:+, options: $*})"
+  echo "$(grep '^Listening' "$output_file") (pid $pid${*:+, options: $*})"
 }
 
 stop() {

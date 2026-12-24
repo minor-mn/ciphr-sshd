@@ -49,7 +49,36 @@ end
 
 private alias Message = Ciphr::SSH::Message
 
+# Returns what is logged during the block.
+private def logged(&) : String
+  output = IO::Memory.new
+  Log4cr.configure do |config|
+    config.add_appender Log4cr::OutputStreamAppender.new("spec", output, Log4cr::PatternLayout.new("%p %m%n"))
+    config.root level: Log4cr::Level::INFO, appenders: ["spec"]
+  end
+  yield
+  20.times { output.to_s.includes?("Disconnected") ? break : sleep(10.milliseconds) }
+  output.to_s
+ensure
+  Log4cr::Configurator.configure(Log4cr::DefaultConfiguration.new)
+end
+
 describe Ciphr::SSHD::Server do
+  it "logs logins and rejected keys" do
+    log = logged do
+      with_client do |client|
+        client.handshake
+        client.request_authentication
+        client.write_packet(client.signed_request(STRANGER, "evil\nuser"))
+        client.expect(Message::USERAUTH_FAILURE)
+        client.login(SIGNER)
+      end
+    end
+    log.should match(/^INFO Rejected #{Regex.escape(public_key(STRANGER).fingerprint)} for "evil\\nuser" from 127\.0\.0\.1:\d+$/m)
+    log.should match(/^INFO Accepted #{Regex.escape(public_key(SIGNER).fingerprint)} for "me" from 127\.0\.0\.1:\d+$/m)
+    log.should match(/^INFO Disconnected "me" from 127\.0\.0\.1:\d+$/m)
+  end
+
   it "runs a command" do
     with_login do |client|
       client.exec(client.open_session, "hello")
