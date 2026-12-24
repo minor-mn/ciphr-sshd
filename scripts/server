@@ -1,0 +1,95 @@
+#!/bin/bash
+# Builds the sshd and runs it in the background.
+#
+#   ./scripts/server start|restart [options]
+#   ./scripts/server stop
+#
+# The options are those of the sshd:
+#
+#   -p, --port PORT           default: 2222
+#   -l, --listen ADDRESS      default: 127.0.0.1
+#   --host-key FILE           created if missing, default: bin/ciphr-sshd.host_key
+#   --authorized-keys FILE    default: ~/.ssh/authorized_keys of each user
+#
+# Without options, those of the last successful start are used again. To go back
+# to the defaults, delete bin/ciphr-sshd.options. The log is in
+# bin/ciphr-sshd.log.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+binary=$root/bin/ciphr-sshd
+pid_file=$binary.pid
+log_file=$binary.log
+# The directory of the start, for relative paths, and one option per line
+options_file=$binary.options
+
+# Prints the process ID if the server is running.
+running() {
+  local pid
+  pid=$(cat "$pid_file" 2>/dev/null) || return 1
+  # The ID may belong to another process by now.
+  case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+    "$binary "*) echo "$pid" ;;
+    *) return 1 ;;
+  esac
+}
+
+build() (
+  cd "$root"
+  mkdir -p bin
+  [ -d lib ] || shards install
+  crystal build --release src/sshd.cr -o "$binary"
+)
+
+start() {
+  local pid line directory=$PWD
+  if pid=$(running); then
+    echo "Already running (pid $pid)"
+    return
+  fi
+
+  if [ $# -eq 0 ] && [ -f "$options_file" ]; then
+    {
+      IFS= read -r directory
+      while IFS= read -r line; do set -- "$@" "$line"; done
+    } <"$options_file"
+  fi
+
+  : >"$log_file"
+  # A later --host-key replaces the first one.
+  (cd "$directory" && exec nohup "$binary" --host-key "$binary.host_key" "$@") >>"$log_file" 2>&1 </dev/null &
+  pid=$!
+  while ! grep -q '^Listening' "$log_file"; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "Failed to start:" >&2
+      cat "$log_file" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  echo "$pid" >"$pid_file"
+  printf '%s\n' "$directory" "$@" >"$options_file"
+  echo "$(grep '^Listening' "$log_file") (pid $pid${*:+, options: $*})"
+}
+
+stop() {
+  local pid
+  if ! pid=$(running); then
+    echo "Not running"
+    return
+  fi
+  kill "$pid"
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  rm -f "$pid_file"
+  echo "Stopped"
+}
+
+action=${1:-}
+[ $# -eq 0 ] || shift
+case "$action" in
+  start) build; start "$@" ;;
+  stop) stop ;;
+  # Builds first, so that the server keeps running if that fails
+  restart) build; stop; start "$@" ;;
+  *) echo "Usage: $0 start|stop|restart [options]" >&2; exit 1 ;;
+esac

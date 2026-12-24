@@ -1,0 +1,24 @@
+name: ciphr-sshd
+version: 0.1.0
+
+description: |
+  SSH server library in pure Crystal.
+
+authors:
+  - Dr.Nitrovic
+
+targets:
+  ciphr-sshd:
+    main: src/sshd.cr
+
+dependencies:
+  ciphr:
+    github: minor-mn/ciphr
+    version: ">= 0.3.0"
+  ciphr-ssh:
+    github: minor-mn/ciphr-ssh
+    version: ">= 0.1.0"
+
+crystal: ">= 1.10.0"
+
+license: MIT

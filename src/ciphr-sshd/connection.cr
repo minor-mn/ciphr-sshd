@@ -1,0 +1,274 @@
+require "ciphr-ssh/transport"
+require "ciphr-ssh/user_key"
+require "./session"
+
+module Ciphr::SSHD
+  # Authenticates the client of one connection (RFC 4252) and runs its sessions
+  # (RFC 4254).
+  #
+  # :nodoc:
+  class Connection
+    alias Authenticator = String, Ed25519::PublicKey -> Bool
+    alias Handler = Session -> Nil
+
+    # Failed authentication requests, as recommended by RFC 4252.
+    MAX_FAILURES = 20
+
+    MAX_SESSIONS = 10
+
+    # Environment variables per session.
+    MAX_VARIABLES = 20
+
+    # Reason codes of a rejected channel (RFC 4254, section 5.1).
+    private UNKNOWN_CHANNEL_TYPE = 3
+    private RESOURCE_SHORTAGE    = 4
+
+    getter? authenticated = false
+
+    @sessions = {} of UInt32 => Session
+    @sessions_mutex = Mutex.new
+    @next_id = 0_u32
+
+    def initialize(@transport : SSH::Transport, @authenticator : Authenticator, @handler : Handler, @terminals : Bool = false, @subsystems : Enumerable(String) = [] of String)
+    end
+
+    # Returns when the connection ends.
+    def run : Nil
+      @transport.handshake
+      user, key = authenticate
+      loop { dispatch(@transport.read, user, key) }
+    rescue SSH::Disconnected
+    rescue ex : SSH::ProtocolError
+      Log.info { "Protocol error: #{ex.message}" }
+      begin
+        @transport.disconnect(ex.reason, ex.message || "")
+      rescue IO::Error
+      end
+    rescue ex : IO::Error
+      Log.debug { "Connection lost: #{ex.message}" }
+    ensure
+      @transport.close
+      @sessions_mutex.synchronize { @sessions.values }.each(&.receive_close)
+    end
+
+    private def authenticate : {String, Ed25519::PublicKey}
+      failures = 0
+      loop do
+        message = @transport.read
+        reader = SSH::Reader.new(message[1..])
+        case message[0]
+        when SSH::Message::SERVICE_REQUEST
+          service = reader.text
+          raise SSH::ProtocolError.new("unknown service") unless service == "ssh-userauth"
+          @transport.reply(SSH::Writer.build(SSH::Message::SERVICE_ACCEPT, &.string(service)))
+        when SSH::Message::USERAUTH_REQUEST
+          user = reader.text
+          raise SSH::ProtocolError.new("unknown service") unless reader.text == "ssh-connection"
+          key, signed = check_public_key(user, reader)
+
+          if key && signed
+            @authenticated = true
+            @transport.reply(Bytes[SSH::Message::USERAUTH_SUCCESS])
+            return {user, key}
+          elsif key.nil?
+            failures += 1
+            if failures > MAX_FAILURES
+              raise SSH::ProtocolError.new("too many authentication failures", SSH::ProtocolError::NO_MORE_AUTH)
+            end
+            @transport.reply(SSH::Writer.build(SSH::Message::USERAUTH_FAILURE) do |w|
+              w.string("publickey")
+              w.bool(false)
+            end)
+          end
+        when .>=(80)
+          raise SSH::ProtocolError.new("not authenticated")
+        else
+          @transport.unimplemented
+        end
+      end
+    end
+
+    # Handles the rest of an authentication request. Returns the key if the user
+    # may log in with it, and whether the request was signed. If not, the client
+    # has been told to sign.
+    private def check_public_key(user : String, reader : SSH::Reader) : {Ed25519::PublicKey?, Bool}
+      rejected = {nil, false}
+      return rejected unless reader.text == "publickey"
+
+      signed = reader.bool
+      algorithm = reader.text
+      blob = reader.string
+      return rejected unless algorithm == SSH::UserKey::TYPE
+
+      key = begin
+        SSH::UserKey.decode(blob)
+      rescue Ed25519::InvalidPublicKey
+        return rejected
+      end
+
+      if signed
+        signature = reader.string
+        message = SSH::Writer.build do |w|
+          w.string(@transport.session_id)
+          w.byte(SSH::Message::USERAUTH_REQUEST)
+          w.string(user)
+          w.string("ssh-connection")
+          w.string("publickey")
+          w.bool(true)
+          w.string(algorithm)
+          w.string(blob)
+        end
+        return rejected unless SSH::UserKey.verify(key, message, signature)
+      end
+
+      return rejected unless @authenticator.call(user, key)
+
+      unless signed
+        @transport.reply(SSH::Writer.build(SSH::Message::USERAUTH_PK_OK) do |w|
+          w.string(algorithm)
+          w.string(blob)
+        end)
+      end
+      {key, signed}
+    end
+
+    private def dispatch(message : Bytes, user : String, key : Ed25519::PublicKey) : Nil
+      reader = SSH::Reader.new(message[1..])
+      case message[0]
+      when SSH::Message::USERAUTH_REQUEST
+        # To be ignored after the authentication
+      when SSH::Message::GLOBAL_REQUEST
+        reader.string
+        @transport.reply(Bytes[SSH::Message::REQUEST_FAILURE]) if reader.bool
+      when SSH::Message::CHANNEL_OPEN
+        open_channel(reader, user, key)
+      when SSH::Message::CHANNEL_WINDOW_ADJUST
+        session(reader).receive_window_adjust(reader.uint32)
+      when SSH::Message::CHANNEL_DATA
+        session(reader).receive(reader.string)
+      when SSH::Message::CHANNEL_EXTENDED_DATA
+        session = session(reader)
+        reader.uint32
+        session.discard(reader.string)
+      when SSH::Message::CHANNEL_EOF
+        session(reader).receive_eof
+      when SSH::Message::CHANNEL_CLOSE
+        close_channel(reader)
+      when SSH::Message::CHANNEL_REQUEST
+        handle_request(session(reader), reader)
+      else
+        @transport.unimplemented
+      end
+    end
+
+    private def open_channel(reader : SSH::Reader, user : String, key : Ed25519::PublicKey) : Nil
+      type = reader.text
+      peer_id = reader.uint32
+      window = reader.uint32
+      max_packet_size = reader.uint32
+
+      return reject_channel(peer_id, UNKNOWN_CHANNEL_TYPE, "unknown channel type") unless type == "session"
+      if @sessions_mutex.synchronize { @sessions.size } >= MAX_SESSIONS
+        return reject_channel(peer_id, RESOURCE_SHORTAGE, "too many sessions")
+      end
+
+      session = Session.new(@transport, peer_id, user, key, window, max_packet_size)
+      id = @next_id
+      @next_id &+= 1
+      @sessions_mutex.synchronize { @sessions[id] = session }
+
+      @transport.reply(SSH::Writer.build(SSH::Message::CHANNEL_OPEN_CONFIRMATION) do |w|
+        w.uint32(peer_id)
+        w.uint32(id)
+        w.uint32(Session::WINDOW_SIZE)
+        w.uint32(Session::MAX_DATA_SIZE)
+      end)
+    end
+
+    private def reject_channel(peer_id : UInt32, reason : Int32, description : String) : Nil
+      @transport.reply(SSH::Writer.build(SSH::Message::CHANNEL_OPEN_FAILURE) do |w|
+        w.uint32(peer_id)
+        w.uint32(reason)
+        w.string(description)
+        w.string("")
+      end)
+    end
+
+    private def close_channel(reader : SSH::Reader) : Nil
+      id = reader.uint32
+      session = session(id)
+      session.receive_close
+      if session.started?
+        # Otherwise removed when the handler returns
+        remove(id) if session.closed_by_both?
+      else
+        remove(id)
+        spawn { session.finish }
+      end
+    end
+
+    private def handle_request(session : Session, reader : SSH::Reader) : Nil
+      type = reader.text
+      wants_reply = reader.bool
+
+      accepted = !session.started? && case type
+      when "exec"
+        session.start(reader.text)
+        true
+      when "shell"
+        session.start(nil)
+        true
+      when "subsystem"
+        name = reader.text
+        known = @subsystems.includes?(name)
+        session.start(nil, name) if known
+        known
+      when "pty-req"
+        # Without a terminal, the client echoes and edits lines itself.
+        session.open_terminal(SSH::Terminal.new(reader.text, reader.uint32, reader.uint32)) if @terminals
+        @terminals
+      when "env"
+        name, value = reader.text, reader.text
+        allowed = (name == "LANG" || name.starts_with?("LC_")) && session.env.size < MAX_VARIABLES
+        session.env[name] = value if allowed
+        allowed
+      else
+        false
+      end
+      session.resize(reader.uint32, reader.uint32) if type == "window-change"
+
+      session.reply(accepted) if wants_reply
+      spawn { run_handler(session) } if accepted && session.started?
+    end
+
+    private def run_handler(session : Session) : Nil
+      begin
+        @handler.call(session)
+      rescue ex : IO::Error
+        # Usually because the client is gone
+        Log.debug(exception: ex) { "I/O error in a session" }
+        session.exit_status = 1
+      rescue ex
+        Log.error(exception: ex) { "Unhandled exception in a session" }
+        session.exit_status = 1
+      end
+
+      session.finish
+      if session.closed_by_both?
+        @sessions_mutex.synchronize { @sessions.reject! { |_, other| other.same?(session) } }
+      end
+    end
+
+    private def session(reader : SSH::Reader) : Session
+      session(reader.uint32)
+    end
+
+    private def session(id : UInt32) : Session
+      @sessions_mutex.synchronize { @sessions[id]? } || raise SSH::ProtocolError.new("unknown channel")
+    end
+
+    private def remove(id : UInt32) : Nil
+      @sessions_mutex.synchronize { @sessions.delete(id) }
+    end
+  end
+end
