@@ -18,8 +18,11 @@ writable for others. The server must run as root to log in users other than its 
 It is for Linux and macOS.
 
 `sftp` and `scp` work, also with the old protocol (`scp -O`). Both are implemented
-here and need no other program. They run through the shell of the user, so all users
-must be able to execute the file `ciphr-sshd`.
+here and need no other program, but all users must be able to execute the file
+`ciphr-sshd`. Users with a shell like `nologin` cannot use them.
+
+When a client disconnects, its commands get the signal `SIGHUP`. Use `nohup` for those
+that should go on.
 
 With `--log-file FILE`, logins, rejected keys and errors go to a file instead of the
 output. Every 10 MB, it is archived as `FILE.1.gz`, up to `FILE.5.gz`.

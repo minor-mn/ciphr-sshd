@@ -52,10 +52,14 @@ module Ciphr::SSHD
     # The first argument of the process that becomes the shell.
     private HELPER = "--ciphr-sshd-login"
 
-    # The first argument of the processes that serve files. They are started by
-    # the shell of the user, so that it can refuse, like `nologin`.
+    # The first argument of the processes that serve files.
     private SFTP_HELPER = "--ciphr-sshd-sftp"
     private SCP_HELPER  = "--ciphr-sshd-scp"
+
+    # Shells that would only start the process that serves files. What their
+    # configuration prints would damage the data, so they are not needed. Others
+    # are, because they may refuse, like `nologin`.
+    private SHELLS = {"ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "sh", "tcsh", "zsh"}
 
     # The command of an `scp` client, which expects an `scp` here.
     private SCP_COMMAND = /\Ascp(?=( +-[a-z]+)* +-[a-z]*[tf]( |\z))/
@@ -72,7 +76,7 @@ module Ciphr::SSHD
     def self.init : Nil
       case ARGV[0]?
       when HELPER
-        become_shell(ARGV[1], ARGV[2] == "terminal", ARGV[3]?)
+        become_shell(ARGV[1], ARGV[2], ARGV[3]?)
       when SFTP_HELPER
         serve_files { SFTP.new(STDIN, STDOUT).run }
       when SCP_HELPER
@@ -234,8 +238,14 @@ module Ciphr::SSHD
     end
 
     private def self.run_with_pipes(session, user, env) : Process::Status
-      process = start(session, user, env, "pipes", Process::Redirect::Pipe)
+      process = start(session, user, env, session.subsystem || "pipes", Process::Redirect::Pipe)
+      ended = false
       session.on_close do
+        # Like the end of a terminal. The process is the leader of its group,
+        # except for a moment at its start.
+        unless ended || LibC.kill(-process.pid, LibC::SIGHUP) == 0
+          LibC.kill(process.pid, LibC::SIGHUP)
+        end
         {process.input, process.output, process.error}.each do |io|
           io.close
         rescue IO::Error
@@ -258,6 +268,9 @@ module Ciphr::SSHD
       end
       2.times { done.receive }
       process.wait
+    ensure
+      # The number may belong to another process soon.
+      ended = true
     end
 
     # Copies until the end or an error of either side. Yields the number of
@@ -287,15 +300,14 @@ module Ciphr::SSHD
       Process.new(executable, args, env: env, clear_env: true, input: stdio, output: stdio, error: stdio)
     end
 
-    # Returns the command for the shell. This program takes the place of the
-    # programs `sftp-server` and `scp`.
+    # Returns the command for the shell, or the path of this program for the
+    # subsystem `sftp`. It also takes the place of the program `scp`.
     private def self.command(session : Session, executable : String) : String?
-      program = Process.quote_posix(executable)
       if subsystem = session.subsystem
         raise "unknown subsystem" unless subsystem == "sftp"
-        return "exec #{program} #{SFTP_HELPER}"
+        return executable
       end
-      session.command.try &.sub(SCP_COMMAND) { "#{program} #{SCP_HELPER}" }
+      session.command.try &.sub(SCP_COMMAND) { "#{Process.quote_posix(executable)} #{SCP_HELPER}" }
     end
 
     private def self.open_terminal : {IO::FileDescriptor, IO::FileDescriptor, String}
@@ -327,11 +339,12 @@ module Ciphr::SSHD
     end
 
     # Runs in the new process, still with the rights of the server.
-    private def self.become_shell(name : String, terminal : Bool, command : String?) : NoReturn
+    # *mode* is `terminal`, `pipes` or `sftp`, see `.command` for *command*.
+    private def self.become_shell(name : String, mode : String, command : String?) : NoReturn
       user = find_user(name) || raise "unknown user"
 
       check LibCiphrLogin.setsid, "setsid"
-      check LibCiphrLogin.ioctl(0, LibC::CIPHR_TIOCSCTTY, 0), "TIOCSCTTY" if terminal
+      check LibCiphrLogin.ioctl(0, LibC::CIPHR_TIOCSCTTY, 0), "TIOCSCTTY" if mode == "terminal"
 
       uid, gid = user.id.to_u32, user.group_id.to_u32
       unless LibCiphrLogin.geteuid == uid && uid != 0
@@ -359,7 +372,14 @@ module Ciphr::SSHD
       close_on_exec
 
       path = shell(user)
-      argv = command ? [File.basename(path), "-c", command] : ["-#{File.basename(path)}"]
+      if mode == "sftp" && command
+        execute(command, [command, SFTP_HELPER]) if File.basename(path).in?(SHELLS)
+        command = "exec #{Process.quote_posix(command)} #{SFTP_HELPER}"
+      end
+      execute(path, command ? [File.basename(path), "-c", command] : ["-#{File.basename(path)}"])
+    end
+
+    private def self.execute(path : String, argv : Array(String)) : NoReturn
       pointers = argv.map(&.to_unsafe) << Pointer(UInt8).null
       LibC.execvp(path, pointers)
       raise "cannot run #{path}"
