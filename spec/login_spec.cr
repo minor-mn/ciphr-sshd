@@ -165,6 +165,31 @@ describe Ciphr::SSHD::Login do
     File.delete?(path) if path
   end
 
+  it "ends a command without a terminal when the client disappears" do
+    path = File.tempname
+    with_login do |client|
+      client.exec(client.open_session, "(sleep 1; echo child >> #{path}) & echo $$ > #{path}; wait; echo shell >> #{path}")
+      wait_until { File.exists?(path) && !File.empty?(path) }
+    end
+    pid = File.read(path).to_i64
+    wait_until { !Process.exists?(pid) }
+    sleep 1.2.seconds
+    File.read(path).should eq "#{pid}\n"
+  ensure
+    File.delete?(path) if path
+  end
+
+  it "lets a command go on that ignores the end of the client" do
+    path = File.tempname
+    with_login do |client|
+      client.exec(client.open_session, "trap '' HUP; touch #{path}; sleep 0.5; echo done > #{path}")
+      wait_until { File.exists?(path) }
+    end
+    wait_until { File.read(path) == "done\n" }
+  ensure
+    File.delete?(path) if path
+  end
+
   it "serves files to sftp" do
     with_login do |client|
       channel = client.open_session
@@ -252,6 +277,11 @@ describe Ciphr::SSHD::Login do
     it "serves files with the rights of the user, if the shell allows it" do
       create_user("carol")
       create_user("dave")
+      # A shell whose configuration prints something
+      create_user("erin")
+      Dir.mkdir("/opt/noisy")
+      File.write("/opt/noisy/bash", "#!/bin/bash\necho noise\nexec /bin/bash \"$@\"\n", perm: 0o755)
+      Process.run("usermod", ["-s", "/opt/noisy/bash", "erin"])
       Process.run("usermod", ["-s", "/usr/sbin/nologin", "dave"])
       requests = IO::Memory.new
       {
@@ -267,14 +297,16 @@ describe Ciphr::SSHD::Login do
         requests.write(request)
       end
 
-      {"carol" => "Permission denied", "dave" => "not available"}.each do |user, answer|
+      {"carol" => "Permission denied", "erin" => "Permission denied", "dave" => "not available"}.each do |user, answer|
         with_login(user) do |client|
           channel = client.open_session
           client.request(channel, "subsystem", &.string("sftp"))
           client.expect(Message::CHANNEL_SUCCESS)
           client.send(Message::CHANNEL_DATA, channel, requests.to_slice)
           client.send(Message::CHANNEL_EOF, channel)
-          client.finish[0].scrub.should contain answer
+          output = client.finish[0].scrub
+          output.should contain answer
+          output.should_not contain "noise"
         end
       end
     end
