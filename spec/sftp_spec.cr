@@ -232,6 +232,19 @@ describe Ciphr::SSHD::SFTP do
     end
   end
 
+  it "changes the size of a file that may only be written" do
+    with_sftp do |client, directory|
+      path = File.join(directory, "file")
+      File.write(path, "hello", perm: 0o200)
+      client.status(9) do |w|
+        w.string(path)
+        w.uint32(1)
+        w.uint64(2)
+      end.should eq OK
+      File.size(path).should eq 2
+    end
+  end
+
   it "creates, renames and removes" do
     with_sftp do |client, directory|
       a, b, c = {"a", "b", "c"}.map { |name| File.join(directory, name) }

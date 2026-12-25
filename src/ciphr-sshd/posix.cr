@@ -1,4 +1,5 @@
 lib LibCiphrFiles
+  fun truncate(path : LibC::Char*, size : LibC::OffT) : LibC::Int
   fun pwrite(fd : LibC::Int, buffer : Void*, size : LibC::SizeT, offset : LibC::OffT) : LibC::SSizeT
 end
 
@@ -30,13 +31,13 @@ module Ciphr::SSHD
 
       # Returns the number of bytes, 0 at the end of the file.
       def read(buffer : Bytes, offset : UInt64) : Int32
-        count = LibC.pread(@fd, buffer.to_unsafe.as(Void*), buffer.size, position(offset))
+        count = LibC.pread(@fd, buffer.to_unsafe.as(Void*), buffer.size, Posix.position(offset))
         Posix.check(count, "read", @path).to_i
       end
 
       def write(data : Bytes, offset : UInt64) : Nil
         until data.empty?
-          count = LibCiphrFiles.pwrite(@fd, data.to_unsafe.as(Void*), data.size, position(offset))
+          count = LibCiphrFiles.pwrite(@fd, data.to_unsafe.as(Void*), data.size, Posix.position(offset))
           Posix.check(count, "write", @path)
           data += count
           offset += count
@@ -49,7 +50,7 @@ module Ciphr::SSHD
       end
 
       def truncate(size : UInt64) : Nil
-        Posix.check(LibC.ftruncate(@fd, position(size)), "truncate", @path)
+        Posix.check(LibC.ftruncate(@fd, Posix.position(size)), "truncate", @path)
       end
 
       def chmod(mode : UInt32) : Nil
@@ -71,11 +72,6 @@ module Ciphr::SSHD
       def close : Nil
         fd, @fd = @fd, -1
         Posix.check(LibC.close(fd), "close", @path) if fd >= 0
-      end
-
-      private def position(offset : UInt64) : LibC::OffT
-        raise ArgumentError.new("offset too large") if offset > Int64::MAX
-        LibC::OffT.new(offset)
       end
     end
 
@@ -102,6 +98,16 @@ module Ciphr::SSHD
 
     def self.link(from : String, to : String) : Nil
       check(LibC.link(from.check_no_null_byte, to.check_no_null_byte), "link", from)
+    end
+
+    # Like `Descriptor#truncate`, also for a file that may only be written.
+    def self.truncate(path : String, size : UInt64) : Nil
+      check(LibCiphrFiles.truncate(path.check_no_null_byte, position(size)), "truncate", path)
+    end
+
+    protected def self.position(offset : UInt64) : LibC::OffT
+      raise ArgumentError.new("offset too large") if offset > Int64::MAX
+      LibC::OffT.new(offset)
     end
 
     protected def self.check(result, action : String, path : String)

@@ -105,25 +105,50 @@ module Ciphr::SSHD
       unless keys_file
         directory = File.join(user.home_directory, ".ssh")
         keys_file = File.join(directory, "authorized_keys")
-        {user.home_directory, directory, keys_file}.each do |path|
-          unless private?(path, user)
-            logger.warn("Bad owner or permissions of {}", path) if File.exists?(path)
-            return false
-          end
+        owner = user
+        {user.home_directory, directory}.each do |path|
+          return false unless attributes = Posix.stat?(path)
+          return false unless private?(path, attributes, user)
         end
       end
 
-      info = File.info?(keys_file)
-      return false unless info && info.file? && info.size <= MAX_KEYS_SIZE
-      File.each_line(keys_file) do |line|
+      return false unless keys = read_keys(keys_file, owner)
+      keys.each_line do |line|
         return true if SSH::PublicKey.parse(line) == key
       rescue SSH::InvalidKey
         # A comment, another type or options
       end
       false
+    rescue File::NotFoundError
+      false
     rescue ex : File::Error
       logger.warn("Cannot read the keys of {}: {}", name, ex.message)
       false
+    end
+
+    # Returns the content of a file of keys, which must belong to *owner*, if
+    # given.
+    #
+    # Checks the open file, because the user may replace it at any time. Opening
+    # a named pipe would otherwise stop the whole server.
+    private def self.read_keys(path : String, owner : System::User?) : String?
+      file = Posix::Descriptor.new(path, LibC::O_RDONLY | LibC::O_NONBLOCK | LibC::CIPHR_O_NOCTTY)
+      begin
+        attributes = file.attributes
+        return if owner && !private?(path, attributes, owner)
+        return unless attributes.file? && attributes.size <= MAX_KEYS_SIZE
+
+        buffer = Bytes.new(attributes.size)
+        size = 0
+        while size < buffer.size
+          count = file.read(buffer + size, size.to_u64)
+          break if count == 0
+          size += count
+        end
+        String.new(buffer[0, size])
+      ensure
+        file.close
+      end
     end
 
     # Runs the shell or the command of *session* as its user.
@@ -370,10 +395,10 @@ module Ciphr::SSHD
       user.shell.presence || "/bin/sh"
     end
 
-    private def self.private?(path : String, user : System::User) : Bool
-      return false unless info = File.info?(path)
-      others = File::Permissions::GroupWrite | File::Permissions::OtherWrite
-      info.owner_id.in?("0", user.id) && (info.permissions & others).none?
+    private def self.private?(path : String, attributes : Posix::Attributes, user : System::User) : Bool
+      return true if attributes.uid.in?(0_u32, user.id.to_u32) && attributes.mode & 0o022 == 0
+      logger.warn("Bad owner or permissions of {}", path)
+      false
     end
   end
 end

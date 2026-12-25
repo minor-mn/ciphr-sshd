@@ -153,8 +153,8 @@ describe Ciphr::SSHD::Server do
       client.exec(channel, "cat")
       chunk = Bytes.new(32_000, 1_u8)
       sent = received = 0
-      window = 1 << 20
-      while sent < 5_000_000
+      window = Ciphr::SSHD::Session::WINDOW_SIZE
+      while sent < 2 * Ciphr::SSHD::Session::WINDOW_SIZE
         client.send(Message::CHANNEL_DATA, channel, chunk)
         sent += chunk.size
         window -= chunk.size
@@ -173,10 +173,30 @@ describe Ciphr::SSHD::Server do
     end
   end
 
+  it "ends the oldest connection if too many have not logged in" do
+    with_login do |client| # stays, because it has logged in
+      address = client.@io.as(TCPSocket).remote_address
+      waiting = Array.new(Ciphr::SSHD::Server::MAX_LOGINS + 2) do
+        TCPSocket.new(address.address, address.port).tap do |socket|
+          socket.read_timeout = 5.seconds
+          socket.gets.should eq "SSH-2.0-ciphr_sshd"
+        end
+      end
+      # The server sends its first key exchange message, and then only the end.
+      waiting.first(2).each { |socket| socket.gets_to_end }
+      waiting[2].read_timeout = 50.milliseconds
+      expect_raises(IO::TimeoutError) { waiting[2].gets_to_end }
+      client.exec(client.open_session, "hello")
+      client.finish[0].should eq "me: hello\n"
+    ensure
+      waiting.try &.each(&.close)
+    end
+  end
+
   it "disconnects a client that exceeds the window" do
     with_login do |client|
       channel = client.open_session
-      33.times { client.send(Message::CHANNEL_DATA, channel, Bytes.new(32_000)) }
+      (Ciphr::SSHD::Session::WINDOW_SIZE // 32_000 + 1).times { client.send(Message::CHANNEL_DATA, channel, Bytes.new(32_000)) }
       client.disconnect_reason.should eq 2
     end
   end

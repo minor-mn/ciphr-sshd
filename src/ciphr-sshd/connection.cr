@@ -28,6 +28,9 @@ module Ciphr::SSHD
 
     getter? authenticated = false
 
+    # Closed after the login, or when the connection ends before.
+    getter login_ended = ::Channel(Nil).new
+
     @sessions = {} of UInt32 => Session
     @sessions_mutex = Mutex.new
     @next_id = 0_u32
@@ -39,6 +42,7 @@ module Ciphr::SSHD
     def run : Nil
       @transport.handshake
       user, key = authenticate
+      @login_ended.close
       logger.info("Accepted {} for {} from {}", key.fingerprint, user.inspect, @peer)
       loop { dispatch(@transport.read, user, key) }
     rescue SSH::Disconnected
@@ -51,6 +55,7 @@ module Ciphr::SSHD
     rescue ex : IO::Error
       logger.debug("Connection from {} lost: {}", @peer, ex.message)
     ensure
+      @login_ended.close
       @transport.close
       logger.info("Disconnected {} from {}", user.inspect, @peer) if user
       @sessions_mutex.synchronize { @sessions.values }.each(&.receive_close)

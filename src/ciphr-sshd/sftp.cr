@@ -320,7 +320,7 @@ module Ciphr::SSHD
 
     private def change(id : UInt32, target : String | Posix::Descriptor, changes : Changes) : Nil
       if size = changes.size
-        target.is_a?(String) ? File.open(target, "r+", &.truncate(size)) : target.truncate(size)
+        target.is_a?(String) ? Posix.truncate(target, size) : target.truncate(size)
       end
       if mode = changes.mode
         target.is_a?(String) ? Posix.chmod(target, mode) : target.chmod(mode)

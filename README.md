@@ -24,6 +24,9 @@ must be able to execute the file `ciphr-sshd`.
 With `--log-file FILE`, logins, rejected keys and errors go to a file instead of the
 output. Every 10 MB, it is archived as `FILE.1.gz`, up to `FILE.5.gz`.
 
+Clients have two minutes to log in, and at most 100 connections can wait for that: a
+further one ends the oldest. Clients that vanish are disconnected after 15 minutes.
+
 Not supported: passwords, PAM, login records (`last`), and forwarding of ports,
 agents and X11.
 
