@@ -214,6 +214,15 @@ describe Ciphr::SSHD::Login do
     ensure
       file.try &.delete
     end
+
+    it "does not wait for a named pipe" do
+      path = File.tempname("keys")
+      Process.run("mkfifo", [path]).success?.should be_true
+      Login.authorized?(USER, KEY, path).should be_false
+      Login.authorized?(USER, KEY, "#{path}-missing").should be_false
+    ensure
+      File.delete?(path) if path
+    end
   end
 
   # These run in a container, see README.md.

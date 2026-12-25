@@ -25,9 +25,23 @@ module Ciphr::SSHD
     # Time for clients to authenticate.
     LOGIN_TIMEOUT = 2.minutes
 
+    # Connections that have not logged in yet. A further one ends the oldest, so
+    # that nobody can use up the open files of the process and keep others out.
+    MAX_LOGINS = 100
+
+    # Clients that vanish are noticed after 15 minutes without a sign of life,
+    # but a computer may sleep for a while.
+    private KEEPALIVE_IDLE     = 5 * 60
+    private KEEPALIVE_INTERVAL = 60
+    private KEEPALIVE_COUNT    = 10
+
     @authenticator : Connection::Authenticator?
     @handler : Connection::Handler?
     @listener : TCPServer?
+
+    # The oldest first
+    @logins = [] of {ServerTransport, Connection}
+    @logins_mutex = Mutex.new
 
     # Whether clients may request a terminal. They then send each key as it is
     # typed and leave echo and line editing to the block of `#handle`.
@@ -87,17 +101,37 @@ module Ciphr::SSHD
     private def serve(socket : TCPSocket, authenticator, handler) : Nil
       socket.tcp_nodelay = true
       socket.keepalive = true
+      socket.tcp_keepalive_idle = KEEPALIVE_IDLE
+      socket.tcp_keepalive_interval = KEEPALIVE_INTERVAL
+      socket.tcp_keepalive_count = KEEPALIVE_COUNT
       transport = ServerTransport.new(socket, @host_key)
       connection = Connection.new(transport, authenticator, handler, terminals?, subsystems, peer: socket.remote_address.to_s)
 
-      spawn do
-        sleep LOGIN_TIMEOUT
-        transport.close unless connection.authenticated?
-      end
+      limit_login(transport, connection)
       connection.run
     rescue ex
       logger.error("Connection failed", exception: ex)
       socket.close
+    end
+
+    private def limit_login(transport : ServerTransport, connection : Connection) : Nil
+      oldest = @logins_mutex.synchronize do
+        @logins << {transport, connection}
+        @logins.shift if @logins.size > MAX_LOGINS
+      end
+      if oldest && !oldest[1].authenticated?
+        logger.info("Too many connections without a login, closed the oldest")
+        oldest[0].close
+      end
+
+      spawn do
+        select
+        when connection.login_ended.receive?
+        when timeout(LOGIN_TIMEOUT)
+          transport.close
+        end
+        @logins_mutex.synchronize { @logins.reject! { |_, other| other.same?(connection) } }
+      end
     end
   end
 end
