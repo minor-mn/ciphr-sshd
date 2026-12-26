@@ -8,8 +8,19 @@ module Ciphr::SSHD
   class ServerTransport < SSH::Transport
     IDENTIFICATION = "SSH-2.0-ciphr_sshd"
 
+    getter last_activity : Time::Instant = Time.instant
+
     def initialize(io : IO, @host_key : SSH::HostKey, rekey_after : Int64 = REKEY_AFTER)
       super(io, rekey_after)
+    end
+
+    def read : Bytes
+      super.tap { @last_activity = Time.instant }
+    end
+
+    def send(message : Bytes) : Nil
+      @last_activity = Time.instant
+      super
     end
 
     private def client? : Bool

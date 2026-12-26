@@ -104,6 +104,11 @@ module Ciphr::SSHD
     end
 
     # :nodoc:
+    def close_received? : Bool
+      @monitor.synchronize { @close_received }
+    end
+
+    # :nodoc:
     def receive_close : Nil
       callback = @monitor.synchronize do
         next if @close_received

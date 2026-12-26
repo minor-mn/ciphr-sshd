@@ -6,13 +6,11 @@ require "./sftp"
 
 {% if flag?(:darwin) %}
   lib LibC
-    CIPHR_O_NOCTTY   =    0x20000
     CIPHR_TIOCSCTTY  = 0x20007461
     CIPHR_TIOCSWINSZ = 0x80087467
   end
 {% elsif flag?(:linux) %}
   lib LibC
-    CIPHR_O_NOCTTY   =  0x100
     CIPHR_TIOCSCTTY  = 0x540e
     CIPHR_TIOCSWINSZ = 0x5414
   end
@@ -69,7 +67,8 @@ module Ciphr::SSHD
 
     private PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-    private MAX_KEYS_SIZE = 1024 * 1024
+    private MAX_KEYS_SIZE     = 1024 * 1024
+    private MAX_HOST_KEY_SIZE = 4096
 
     # Becomes the shell or serves files if this process was started by `.run`.
     # Otherwise returns.
@@ -97,32 +96,66 @@ module Ciphr::SSHD
       exit 1
     end
 
+    # Loads the host key from *path*, creating it with mode `0600` if the file
+    # does not exist.
+    #
+    # Raises `File::Error` if *path* is not a regular file owned by this user
+    # without permissions for others, or `SSH::InvalidKey` if its content is
+    # invalid.
+    def self.host_key(path : String) : SSH::HostKey
+      if bytes = read_host_key(path)
+        return SSH::HostKey.new(bytes)
+      end
+
+      key = SSH::HostKey.generate
+      file = Posix::Descriptor.new(
+        path,
+        LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL | LibC::CIPHR_O_NOCTTY,
+        0o600,
+      )
+      begin
+        file.chmod(0o600)
+        file.write(key.to_slice, 0)
+      ensure
+        file.close
+      end
+      key
+    end
+
+    private def self.read_host_key(path : String) : Bytes?
+      euid = LibCiphrLogin.geteuid
+      read_regular_file(path, MAX_HOST_KEY_SIZE) do |attributes|
+        unless attributes.uid == euid && attributes.mode & 0o077 == 0
+          raise File::AccessDeniedError.new("Bad owner or permissions", file: path)
+        end
+      end
+    rescue File::NotFoundError
+      nil
+    end
+
     # Returns whether *key* is in the file `.ssh/authorized_keys` of the user,
     # or in *keys_file*. Lines with options are ignored.
     #
-    # The file, and the directories up to the home, must belong to the user or
-    # root and must not be writable for others.
-    def self.authorized?(name : String, key : SSH::PublicKey, keys_file : String? = nil) : Bool
+    # The file and its parent directory (or the directories up to the home) must
+    # belong to the expected owner or root and must not be writable for others.
+    # Root may only log in when *permit_root* is `true`.
+    def self.authorized?(name : String, key : SSH::PublicKey, keys_file : String? = nil, *, permit_root : Bool = false) : Bool
       return false unless user = find_user(name)
+      return false if user.id.to_u32 == 0 && !permit_root
       return false unless possible?(user)
 
-      unless keys_file
+      if keys_file
+        owner_uid = LibCiphrLogin.geteuid
+        return false unless directory_private?(File.dirname(keys_file), owner_uid)
+      else
+        owner_uid = user.id.to_u32
         directory = File.join(user.home_directory, ".ssh")
         keys_file = File.join(directory, "authorized_keys")
-        owner = user
-        {user.home_directory, directory}.each do |path|
-          return false unless attributes = Posix.stat?(path)
-          return false unless private?(path, attributes, user)
-        end
+        return false unless directory_private?(user.home_directory, owner_uid) && directory_private?(directory, owner_uid)
       end
 
-      return false unless keys = read_keys(keys_file, owner)
-      keys.each_line do |line|
-        return true if SSH::PublicKey.parse(line) == key
-      rescue SSH::InvalidKey
-        # A comment, another type or options
-      end
-      false
+      return false unless keys = read_keys(keys_file, owner_uid)
+      contains_key?(keys, key.type.to_slice, Base64.strict_encode(key.blob).to_slice)
     rescue File::NotFoundError
       false
     rescue ex : File::Error
@@ -130,29 +163,79 @@ module Ciphr::SSHD
       false
     end
 
-    # Returns the content of a file of keys, which must belong to *owner*, if
-    # given.
+    private def self.directory_private?(path : String, owner_uid : UInt32) : Bool
+      return false unless attributes = Posix.stat?(path)
+      return false unless attributes.directory?
+      private?(path, attributes, owner_uid)
+    end
+
+    # Returns the content of a file of keys, which must belong to *owner_uid* or
+    # root and must not be writable for others.
     #
     # Checks the open file, because the user may replace it at any time. Opening
     # a named pipe would otherwise stop the whole server.
-    private def self.read_keys(path : String, owner : System::User?) : String?
+    private def self.read_keys(path : String, owner_uid : UInt32) : Bytes?
+      read_regular_file(path, MAX_KEYS_SIZE) do |attributes|
+        return unless private?(path, attributes, owner_uid)
+      end
+    end
+
+    private def self.read_regular_file(path : String, max_size : Int, & : Posix::Attributes ->) : Bytes
       file = Posix::Descriptor.new(path, LibC::O_RDONLY | LibC::O_NONBLOCK | LibC::CIPHR_O_NOCTTY)
       begin
         attributes = file.attributes
-        return if owner && !private?(path, attributes, owner)
-        return unless attributes.file? && attributes.size <= MAX_KEYS_SIZE
+        raise File::Error.new("Not a regular file", file: path) unless attributes.file?
+        yield attributes
+        raise File::Error.new("File is too large", file: path) if attributes.size > max_size
 
-        buffer = Bytes.new(attributes.size)
+        buffer = Bytes.new(attributes.size.to_i + 1)
         size = 0
         while size < buffer.size
           count = file.read(buffer + size, size.to_u64)
           break if count == 0
           size += count
         end
-        String.new(buffer[0, size])
+        raise File::Error.new("File is too large", file: path) if size > max_size
+        buffer[0, size]
       ensure
         file.close
       end
+    end
+
+    private def self.contains_key?(keys : Bytes, type : Bytes, encoded : Bytes) : Bool
+      until keys.empty?
+        newline = keys.index(0x0a_u8)
+        if newline
+          line = keys[0, newline]
+          keys += newline + 1
+        else
+          line = keys
+          keys = Bytes.empty
+        end
+        return true if key_matches?(line, type, encoded)
+      end
+      false
+    end
+
+    private def self.key_matches?(line : Bytes, type : Bytes, encoded : Bytes) : Bool
+      line = trim_leading_space(line)
+      return false if line.empty? || line[0] == '#'.ord.to_u8
+      return false unless line.size > type.size && line[0, type.size] == type && ascii_space?(line[type.size])
+
+      rest = trim_leading_space(line + type.size)
+      return false unless rest.size >= encoded.size && rest[0, encoded.size] == encoded
+      rest.size == encoded.size || ascii_space?(rest[encoded.size])
+    end
+
+    private def self.trim_leading_space(bytes : Bytes) : Bytes
+      while !bytes.empty? && ascii_space?(bytes[0])
+        bytes += 1
+      end
+      bytes
+    end
+
+    private def self.ascii_space?(byte : UInt8) : Bool
+      byte == 0x20_u8 || (0x09_u8 <= byte <= 0x0d_u8)
     end
 
     # Runs the shell or the command of *session* as its user.
@@ -208,31 +291,7 @@ module Ciphr::SSHD
       rescue IO::Error
       end
 
-      copied = 0_i64
-      writing = false
-      done = ::Channel(Nil).new(1)
-      spawn do
-        copy(master, session) do |size|
-          writing = !writing
-          copied += size
-        end
-      ensure
-        done.send(nil)
-      end
-
-      status = process.wait
-      # Send the remaining output, but do not wait for background processes that
-      # keep the terminal open.
-      loop do
-        before = copied
-        select
-        when done.receive
-          break
-        when timeout(100.milliseconds)
-          break if copied == before && !writing
-        end
-      end
-      status
+      wait_and_drain(process, { {master, session} })
     ensure
       master.try &.close
     end
@@ -246,10 +305,7 @@ module Ciphr::SSHD
         unless ended || LibC.kill(-process.pid, LibC::SIGHUP) == 0
           LibC.kill(process.pid, LibC::SIGHUP)
         end
-        {process.input, process.output, process.error}.each do |io|
-          io.close
-        rescue IO::Error
-        end
+        close_pipes(process)
       end
 
       spawn do
@@ -258,19 +314,53 @@ module Ciphr::SSHD
       rescue IO::Error
       end
 
-      done = ::Channel(Nil).new(2)
-      { {process.output, session}, {process.error, session.stderr} }.each do |source, target|
+      wait_and_drain(process, { {process.output, session}, {process.error, session.stderr} })
+    ensure
+      # The number may belong to another process soon.
+      ended = true
+      close_pipes(process) if process
+    end
+
+    # Waits for *process* and sends the remaining output of *streams*, without
+    # waiting for background processes that keep them open.
+    private def self.wait_and_drain(process : Process, streams) : Process::Status
+      copied = 0_i64
+      writers = 0
+      done = ::Channel(Nil).new(streams.size)
+      streams.each do |source, target|
         spawn do
-          copy(source, target)
+          copy(source, target) do |size|
+            if size > 0
+              writers += 1
+              copied += size
+            else
+              writers -= 1
+            end
+          end
         ensure
           done.send(nil)
         end
       end
-      2.times { done.receive }
-      process.wait
-    ensure
-      # The number may belong to another process soon.
-      ended = true
+
+      status = process.wait
+      remaining = streams.size
+      while remaining > 0
+        before = copied
+        select
+        when done.receive
+          remaining -= 1
+        when timeout(100.milliseconds)
+          break if copied == before && writers == 0
+        end
+      end
+      status
+    end
+
+    private def self.close_pipes(process : Process) : Nil
+      {process.input, process.output, process.error}.each do |io|
+        io.close
+      rescue IO::Error
+      end
     end
 
     # Copies until the end or an error of either side. Yields the number of
@@ -279,9 +369,12 @@ module Ciphr::SSHD
       buffer = Bytes.new(32 * 1024)
       while (size = source.read(buffer)) > 0
         yield size
-        target.write(buffer[0, size])
-        target.flush
-        yield 0
+        begin
+          target.write(buffer[0, size])
+          target.flush
+        ensure
+          yield 0
+        end
       end
     rescue IO::Error
       # On Linux, also the end of the output of a terminal
@@ -415,8 +508,8 @@ module Ciphr::SSHD
       user.shell.presence || "/bin/sh"
     end
 
-    private def self.private?(path : String, attributes : Posix::Attributes, user : System::User) : Bool
-      return true if attributes.uid.in?(0_u32, user.id.to_u32) && attributes.mode & 0o022 == 0
+    private def self.private?(path : String, attributes : Posix::Attributes, uid : UInt32) : Bool
+      return true if attributes.uid.in?(0_u32, uid) && attributes.mode & 0o022 == 0
       logger.warn("Bad owner or permissions of {}", path)
       false
     end

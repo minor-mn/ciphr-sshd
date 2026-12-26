@@ -14,8 +14,9 @@ bin/ciphr-sshd --host-key host.key --port 2222
 
 Users log in with the Ed25519 keys in their `~/.ssh/authorized_keys`. Lines with
 options are ignored. As in OpenSSH, the file and its directories must not be
-writable for others. The server must run as root to log in users other than its own.
-It is for Linux and macOS.
+writable for others. The server must run as root to log in users other than its own,
+and `root` itself may only log in with `--permit-root-login`. It is for Linux and
+macOS.
 
 `sftp` and `scp` work, also with the old protocol (`scp -O`). Both are implemented
 here and need no other program, but all users must be able to execute the file

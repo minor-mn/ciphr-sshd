@@ -1,3 +1,13 @@
+{% if flag?(:darwin) %}
+  lib LibC
+    CIPHR_O_NOCTTY = 0x20000
+  end
+{% elsif flag?(:linux) %}
+  lib LibC
+    CIPHR_O_NOCTTY = 0x100
+  end
+{% end %}
+
 lib LibCiphrFiles
   fun truncate(path : LibC::Char*, size : LibC::OffT) : LibC::Int
   fun pwrite(fd : LibC::Int, buffer : Void*, size : LibC::SizeT, offset : LibC::OffT) : LibC::SSizeT

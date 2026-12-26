@@ -26,22 +26,86 @@ module Ciphr::SSHD
     private UNKNOWN_CHANNEL_TYPE = 3
     private RESOURCE_SHORTAGE    = 4
 
+    # Reason code of a rejected connection (RFC 4253, section 11.1).
+    private TOO_MANY_CONNECTIONS = 12_u32
+
+    # Tracks open connections and sessions across a `Server`.
+    #
+    # :nodoc:
+    class Limits
+      @mutex = Mutex.new
+      @connections = 0
+      @user_connections = Hash(String, Int32).new(0)
+      @sessions = 0
+
+      def initialize(
+        @max_connections : -> Int32,
+        @max_connections_per_user : -> Int32?,
+        @max_sessions : -> Int32,
+      )
+      end
+
+      def acquire_connection(user : String) : Bool
+        @mutex.synchronize do
+          return false if @connections >= @max_connections.call
+          if per_user = @max_connections_per_user.call
+            return false if @user_connections[user] >= per_user
+          end
+          @connections += 1
+          @user_connections[user] += 1
+          true
+        end
+      end
+
+      def release_connection(user : String) : Nil
+        @mutex.synchronize do
+          @connections -= 1
+          count = @user_connections[user] - 1
+          count <= 0 ? @user_connections.delete(user) : (@user_connections[user] = count)
+        end
+      end
+
+      def acquire_session : Bool
+        @mutex.synchronize do
+          return false if @sessions >= @max_sessions.call
+          @sessions += 1
+          true
+        end
+      end
+
+      def release_sessions(count : Int32 = 1) : Nil
+        return if count <= 0
+        @mutex.synchronize { @sessions -= count }
+      end
+    end
+
     getter? authenticated = false
 
     # Closed after the login, or when the connection ends before.
     getter login_ended = ::Channel(Nil).new
 
+    # Closed when the connection ends.
+    getter ended = ::Channel(Nil).new
+
     @sessions = {} of UInt32 => Session
+    @running_handlers = Set(UInt32).new
+    @connection_ended = false
     @sessions_mutex = Mutex.new
     @next_id = 0_u32
 
-    def initialize(@transport : SSH::Transport, @authenticator : Authenticator, @handler : Handler, @terminals : Bool = false, @subsystems : Enumerable(String) = [] of String, *, @peer : String = "unknown")
+    def initialize(
+      @transport : SSH::Transport, @authenticator : Authenticator, @handler : Handler,
+      @terminals : Bool = false, @subsystems : Enumerable(String) = [] of String,
+      *, @peer : String = "unknown", @limits : Limits? = nil,
+    )
     end
 
     # Returns when the connection ends.
     def run : Nil
+      acquired_user = nil
       @transport.handshake
       user, key = authenticate
+      acquired_user = user
       @login_ended.close
       logger.info("Accepted {} for {} from {}", key.fingerprint, user.inspect, @peer)
       loop { dispatch(@transport.read, user, key) }
@@ -56,9 +120,23 @@ module Ciphr::SSHD
       logger.debug("Connection from {} lost: {}", @peer, ex.message)
     ensure
       @login_ended.close
+      @ended.close
       @transport.close
-      logger.info("Disconnected {} from {}", user.inspect, @peer) if user
-      @sessions_mutex.synchronize { @sessions.values }.each(&.receive_close)
+      logger.info("Disconnected {} from {}", acquired_user.inspect, @peer) if acquired_user
+      sessions, released = @sessions_mutex.synchronize do
+        @connection_ended = true
+        current = @sessions.values
+        removed = 0
+        @sessions.reject! do |id, _|
+          done = !@running_handlers.includes?(id)
+          removed += 1 if done
+          done
+        end
+        {current, removed}
+      end
+      sessions.each(&.receive_close)
+      @limits.try &.release_sessions(released)
+      @limits.try &.release_connection(acquired_user) if acquired_user
     end
 
     private def authenticate : {String, SSH::PublicKey}
@@ -77,6 +155,16 @@ module Ciphr::SSHD
           key, signed = check_public_key(user, reader)
 
           if key && signed
+            if limits = @limits
+              unless limits.acquire_connection(user)
+                logger.info("Too many connections, rejected {} from {}", user.inspect, @peer)
+                begin
+                  @transport.disconnect(TOO_MANY_CONNECTIONS, "too many connections")
+                rescue IO::Error
+                end
+                raise SSH::Disconnected.new
+              end
+            end
             @authenticated = true
             @transport.reply(Bytes[SSH::Message::USERAUTH_SUCCESS])
             return {user, key}
@@ -174,7 +262,8 @@ module Ciphr::SSHD
       when SSH::Message::CHANNEL_CLOSE
         close_channel(reader)
       when SSH::Message::CHANNEL_REQUEST
-        handle_request(session(reader), reader)
+        id = reader.uint32
+        handle_request(id, session(id), reader)
       else
         @transport.unimplemented
       end
@@ -187,14 +276,17 @@ module Ciphr::SSHD
       max_packet_size = reader.uint32
 
       return reject_channel(peer_id, UNKNOWN_CHANNEL_TYPE, "unknown channel type") unless type == "session"
-      if @sessions_mutex.synchronize { @sessions.size } >= MAX_SESSIONS
-        return reject_channel(peer_id, RESOURCE_SHORTAGE, "too many sessions")
-      end
 
       session = Session.new(@transport, peer_id, user, key, window, max_packet_size)
-      id = @next_id
-      @next_id &+= 1
-      @sessions_mutex.synchronize { @sessions[id] = session }
+      id = @sessions_mutex.synchronize do
+        next nil if @connection_ended || @sessions.size >= MAX_SESSIONS
+        next nil if (limits = @limits) && !limits.acquire_session
+        allocated = @next_id
+        @next_id &+= 1
+        @sessions[allocated] = session
+        allocated
+      end
+      return reject_channel(peer_id, RESOURCE_SHORTAGE, "too many sessions") unless id
 
       @transport.reply(SSH::Writer.build(SSH::Message::CHANNEL_OPEN_CONFIRMATION) do |w|
         w.uint32(peer_id)
@@ -217,16 +309,14 @@ module Ciphr::SSHD
       id = reader.uint32
       session = session(id)
       session.receive_close
-      if session.started?
-        # Otherwise removed when the handler returns
-        remove(id) if session.closed_by_both?
-      else
-        remove(id)
-        spawn { session.finish }
+      removed = @sessions_mutex.synchronize do
+        !@running_handlers.includes?(id) && !@sessions.delete(id).nil?
       end
+      @limits.try &.release_sessions if removed
+      spawn { session.finish } unless session.started?
     end
 
-    private def handle_request(session : Session, reader : SSH::Reader) : Nil
+    private def handle_request(id : UInt32, session : Session, reader : SSH::Reader) : Nil
       type = reader.text
       wants_reply = reader.bool
 
@@ -257,10 +347,20 @@ module Ciphr::SSHD
       session.resize(reader.uint32, reader.uint32) if type == "window-change"
 
       session.reply(accepted) if wants_reply
-      spawn { run_handler(session) } if accepted && session.started?
+      if accepted && session.started?
+        should_run = @sessions_mutex.synchronize do
+          if @sessions[id]?.same?(session)
+            @running_handlers.add(id)
+            true
+          else
+            false
+          end
+        end
+        spawn { run_handler(id, session) } if should_run
+      end
     end
 
-    private def run_handler(session : Session) : Nil
+    private def run_handler(id : UInt32, session : Session) : Nil
       begin
         @handler.call(session)
       rescue ex : IO::Error
@@ -273,9 +373,12 @@ module Ciphr::SSHD
       end
 
       session.finish
-      if session.closed_by_both?
-        @sessions_mutex.synchronize { @sessions.reject! { |_, other| other.same?(session) } }
+    ensure
+      removed = @sessions_mutex.synchronize do
+        @running_handlers.delete(id)
+        (@connection_ended || session.close_received?) && !@sessions.delete(id).nil?
       end
+      @limits.try &.release_sessions if removed
     end
 
     private def session(reader : SSH::Reader) : Session
@@ -284,10 +387,6 @@ module Ciphr::SSHD
 
     private def session(id : UInt32) : Session
       @sessions_mutex.synchronize { @sessions[id]? } || raise SSH::ProtocolError.new("unknown channel")
-    end
-
-    private def remove(id : UInt32) : Nil
-      @sessions_mutex.synchronize { @sessions.delete(id) }
     end
   end
 end

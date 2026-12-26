@@ -151,6 +151,15 @@ describe Ciphr::SSHD::Login do
     end
   end
 
+  it "does not wait for background processes without a terminal" do
+    started = Time.instant
+    with_login do |client|
+      client.exec(client.open_session, "trap '' HUP; sleep 5 & echo out; echo err >&2")
+      client.finish.should eq({"out\n", "err\n", 0})
+    end
+    (Time.instant - started).should be < 2.seconds
+  end
+
   it "ends the shell when the client disappears" do
     path = File.tempname
     with_login do |client|
@@ -227,26 +236,106 @@ describe Ciphr::SSHD::Login do
     File.delete?(path) if path
   end
 
-  describe ".authorized?" do
-    it "reads a file of keys" do
-      stranger = Ed25519Signer.new(Bytes.new(32, 2_u8))
-      file = File.tempfile("keys", &.print("# comment\n\nssh-rsa AAAA x\ncommand=\"x\" #{key_line(stranger)}\n#{key_line}\n"))
-      Login.authorized?(USER, KEY, file.path).should be_true
-      Login.authorized?(USER, public_key(stranger), file.path).should be_false
-      Login.authorized?("no-such-user", KEY, file.path).should be_false
-      Login.authorized?("", KEY, file.path).should be_false
-      Login.authorized?("root", KEY, file.path).should be_false unless ROOT
+  describe ".host_key" do
+    it "creates a 0600 host key atomically and reloads it" do
+      directory = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
+      path = File.join(directory, "host.key")
+      created = Login.host_key(path)
+      File.info(path).permissions.value.should eq 0o600
+      Login.host_key(path).public_key.should eq created.public_key
     ensure
-      file.try &.delete
+      FileUtils.rm_rf(directory) if directory
+    end
+
+    it "rejects unsafe permissions, non-regular files, dangling symlinks and bad sizes" do
+      directory = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
+      path = File.join(directory, "host.key")
+      created = Login.host_key(path)
+
+      {0o640, 0o604, 0o620}.each do |mode|
+        File.chmod(path, mode)
+        expect_raises(File::AccessDeniedError) { Login.host_key(path) }
+      end
+      File.chmod(path, 0o600)
+      Login.host_key(path).public_key.should eq created.public_key
+
+      expect_raises(File::Error) { Login.host_key(directory) }
+
+      fifo = File.join(directory, "fifo")
+      Process.run("mkfifo", [fifo]).success?.should be_true
+      expect_raises(File::Error) { Login.host_key(fifo) }
+
+      dangling = File.join(directory, "dangling")
+      target = File.join(directory, "missing-target")
+      File.symlink(target, dangling)
+      expect_raises(File::AlreadyExistsError) { Login.host_key(dangling) }
+      File.exists?(target).should be_false
+
+      oversized = File.join(directory, "oversized")
+      File.write(oversized, Bytes.new(5000, 1_u8), perm: 0o600)
+      expect_raises(File::Error) { Login.host_key(oversized) }
+
+      malformed = File.join(directory, "malformed")
+      File.write(malformed, Bytes.new(10, 1_u8), perm: 0o600)
+      expect_raises(Ciphr::SSH::InvalidKey) { Login.host_key(malformed) }
+    ensure
+      FileUtils.rm_rf(directory) if directory
+    end
+  end
+
+  describe ".authorized?" do
+    it "reads a file of keys and checks its permissions and parent directory" do
+      stranger = Ed25519Signer.new(Bytes.new(32, 2_u8))
+      other = Ed25519Signer.new(Bytes.new(32, 3_u8))
+      encoded_other = Base64.strict_encode(public_key(other).blob)
+      directory = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
+      path = File.join(directory, "keys")
+      File.write(
+        path,
+        "# comment\n" \
+        "  # indented comment\r\n" \
+        "\n" \
+        "ssh-rsa AAAA x\n" \
+        "ssh-ed25519-cert-v01@openssh.com #{encoded_other}\n" \
+        "ssh-ed25519 #{encoded_other}extra\n" \
+        "command=\"x\" #{key_line(stranger)}\n" \
+        "  \t#{key_line}\r\n",
+        perm: 0o600,
+      )
+
+      Login.authorized?(USER, KEY, path).should be_true
+      Login.authorized?(USER, public_key(stranger), path).should be_false
+      Login.authorized?(USER, public_key(other), path).should be_false
+      Login.authorized?("no-such-user", KEY, path).should be_false
+      Login.authorized?("", KEY, path).should be_false
+      Login.authorized?("root", KEY, path).should be_false
+      Login.authorized?("root", KEY, path, permit_root: true).should eq ROOT
+
+      {0o620, 0o602}.each do |mode|
+        File.chmod(path, mode)
+        Login.authorized?(USER, KEY, path).should be_false
+      end
+      File.chmod(path, 0o644)
+      Login.authorized?(USER, KEY, path).should be_true
+
+      {0o720, 0o702, 0o1777}.each do |mode|
+        File.chmod(directory, mode)
+        Login.authorized?(USER, KEY, path).should be_false
+      end
+      File.chmod(directory, 0o755)
+      Login.authorized?(USER, KEY, path).should be_true
+    ensure
+      FileUtils.rm_rf(directory) if directory
     end
 
     it "does not wait for a named pipe" do
-      path = File.tempname("keys")
+      directory = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
+      path = File.join(directory, "keys")
       Process.run("mkfifo", [path]).success?.should be_true
       Login.authorized?(USER, KEY, path).should be_false
       Login.authorized?(USER, KEY, "#{path}-missing").should be_false
     ensure
-      File.delete?(path) if path
+      FileUtils.rm_rf(directory) if directory
     end
   end
 
@@ -328,6 +417,22 @@ describe Ciphr::SSHD::Login do
       Login.authorized?("bob", KEY).should be_true
       Process.run("chown", ["daemon", "#{home}/.ssh/authorized_keys"])
       Login.authorized?("bob", KEY).should be_false
+
+      shared_dir = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
+      shared_keys = File.join(shared_dir, "keys")
+      File.write(shared_keys, key_line, perm: 0o600)
+      Login.authorized?("bob", KEY, shared_keys).should be_true
+      Login.authorized?("root", KEY, shared_keys).should be_false
+      Login.authorized?("root", KEY, shared_keys, permit_root: true).should be_true
+      Process.run("chown", ["daemon", shared_keys])
+      Login.authorized?("bob", KEY, shared_keys).should be_false
+
+      foreign_host_key = File.join(shared_dir, "host.key")
+      Login.host_key(foreign_host_key)
+      Process.run("chown", ["daemon", foreign_host_key])
+      expect_raises(File::AccessDeniedError) { Login.host_key(foreign_host_key) }
+    ensure
+      FileUtils.rm_rf(shared_dir) if shared_dir
     end
   end
 end

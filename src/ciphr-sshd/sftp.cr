@@ -10,11 +10,15 @@ module Ciphr::SSHD
   # It runs with the rights of the process, which are the only restriction.
   class SFTP
     # Larger packets end the connection, larger reads are shortened.
-    private MAX_PACKET_SIZE = 256 * 1024
-    private MAX_READ_SIZE   = 255 * 1024
+    private MAX_PACKET_SIZE  = 256 * 1024
+    private MAX_READ_SIZE    = 255 * 1024
+    private DATA_HEADER_SIZE = 13
 
     # Directory entries per reply.
     private MAX_ENTRIES = 100
+
+    # Open files and directories at the same time.
+    private MAX_HANDLES = 100
 
     private EXTENSIONS = {
       "posix-rename@openssh.com" => "1",
@@ -97,11 +101,29 @@ module Ciphr::SSHD
 
     # A listing in progress.
     private class Listing
-      getter path : String
-      getter names : Array(String)
+      @dir : Dir
+      @eof = false
 
-      def initialize(@path)
-        @names = [".", ".."] + Dir.children(@path)
+      def initialize(@path : String)
+        @dir = Dir.open(@path)
+      end
+
+      def next_entries(max : Int32) : Array(Entry)
+        return [] of Entry if @eof
+        entries = [] of Entry
+        max.times do
+          name = @dir.read
+          unless name
+            @eof = true
+            break
+          end
+          entries << Entry.new(name, Posix.stat?(File.join(@path, name), follow: false))
+        end
+        entries
+      end
+
+      def close : Nil
+        @dir.close
       end
     end
 
@@ -138,6 +160,7 @@ module Ciphr::SSHD
 
     @handles = {} of UInt32 => {Posix::Descriptor, OpenFlags} | Listing
     @next_handle = 0_u32
+    @read_buffer : Bytes?
     @users = {} of UInt32 => String
     @groups = {} of UInt32 => String
 
@@ -155,7 +178,11 @@ module Ciphr::SSHD
       end
     rescue IO::EOFError
     ensure
-      @handles.each_value { |handle| handle[0].close if handle.is_a?(Tuple) }
+      @handles.each_value do |handle|
+        close_handle(handle)
+      rescue File::Error | IO::Error
+      end
+      @handles.clear
     end
 
     private def process(packet : Bytes) : Nil
@@ -198,8 +225,10 @@ module Ciphr::SSHD
       in .fstat?    then reply_attributes(id, file(reader)[0].attributes)
       in .setstat?  then change(id, reader.text, read_changes(reader))
       in .fsetstat? then change(id, file(reader)[0], read_changes(reader))
-      in .opendir?  then reply_handle(id, Listing.new(reader.text))
-      in .readdir?  then read_directory(id, reader)
+      in .opendir?
+        check_handle_limit
+        reply_handle(id, Listing.new(reader.text))
+      in .readdir? then read_directory(id, reader)
       in .remove?
         path = reader.text
         fail(Status::Failure, "is a directory") if Posix.stat(path, follow: false).directory?
@@ -248,6 +277,7 @@ module Ciphr::SSHD
     end
 
     private def open(id : UInt32, path : String, flags : OpenFlags, changes : Changes) : Nil
+      check_handle_limit
       mode = case flags
              when .includes?(OpenFlags::Read | OpenFlags::Write) then LibC::O_RDWR
              when .write?                                        then LibC::O_WRONLY
@@ -265,21 +295,32 @@ module Ciphr::SSHD
     private def close(id : UInt32, reader : SSH::Reader) : Nil
       number = handle_number(reader)
       handle = @handles.delete(number) || fail(Status::Failure, "invalid handle")
-      handle[0].close if handle.is_a?(Tuple)
+      close_handle(handle)
       reply_status(id)
+    end
+
+    private def close_handle(handle : {Posix::Descriptor, OpenFlags} | Listing) : Nil
+      handle.is_a?(Tuple) ? handle[0].close : handle.close
+    end
+
+    private def check_handle_limit : Nil
+      fail(Status::Failure, "too many open handles") if @handles.size >= MAX_HANDLES
     end
 
     private def read(id : UInt32, reader : SSH::Reader) : Nil
       descriptor, _ = file(reader)
       offset = reader.uint64
-      buffer = Bytes.new(Math.min(reader.uint32, MAX_READ_SIZE.to_u32))
-      count = descriptor.read(buffer, offset)
+      requested = Math.min(reader.uint32, MAX_READ_SIZE.to_u32).to_i
+      buffer = @read_buffer ||= Bytes.new(DATA_HEADER_SIZE + MAX_READ_SIZE)
+      count = descriptor.read(buffer[DATA_HEADER_SIZE, requested], offset)
       return reply_status(id, Status::Eof) if count == 0
 
-      write(SSH::Writer.build(Reply::Data.value) do |w|
-        w.uint32(id)
-        w.string(buffer[0, count])
-      end)
+      IO::ByteFormat::BigEndian.encode((9 + count).to_u32, buffer[0, 4])
+      buffer[4] = Reply::Data.value
+      IO::ByteFormat::BigEndian.encode(id, buffer[5, 4])
+      IO::ByteFormat::BigEndian.encode(count.to_u32, buffer[9, 4])
+      @output.write(buffer[0, DATA_HEADER_SIZE + count])
+      @output.flush
     end
 
     private def write(id : UInt32, reader : SSH::Reader) : Nil
@@ -292,12 +333,10 @@ module Ciphr::SSHD
     private def read_directory(id : UInt32, reader : SSH::Reader) : Nil
       listing = @handles[handle_number(reader)]?
       fail(Status::Failure, "invalid handle") unless listing.is_a?(Listing)
-      names = listing.names.shift(MAX_ENTRIES)
-      return reply_status(id, Status::Eof) if names.empty?
+      entries = listing.next_entries(MAX_ENTRIES)
+      return reply_status(id, Status::Eof) if entries.empty?
 
-      reply_names(id, names.map do |name|
-        Entry.new(name, Posix.stat?(File.join(listing.path, name), follow: false))
-      end)
+      reply_names(id, entries)
     end
 
     private def rename(id : UInt32, from : String, to : String) : Nil
@@ -391,6 +430,9 @@ module Ciphr::SSHD
     end
 
     private def reply_handle(id : UInt32, handle) : Nil
+      while @handles.has_key?(@next_handle)
+        @next_handle &+= 1
+      end
       number = @next_handle
       @next_handle &+= 1
       @handles[number] = handle
