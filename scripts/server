@@ -10,6 +10,9 @@
 #   -l, --listen ADDRESS      default: 0.0.0.0
 #   --host-key FILE           created if missing, default: config/ciphr-sshd.host_key
 #   --authorized-keys FILE    default: ~/.ssh/authorized_keys of each user
+#   --permit-root-login       allow root to log in
+#   --max-connections NUMBER  default: 10
+#   --max-sessions NUMBER     default: 20
 #   --log-file FILE           default: logs/ciphr-sshd.log
 #
 # Without options, those of the last successful start are used again. To go back

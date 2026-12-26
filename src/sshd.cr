@@ -8,6 +8,9 @@ address = "0.0.0.0"
 port = 2222
 host_key_file = nil
 keys_file = nil
+permit_root = false
+max_connections = 10
+max_sessions = 20
 log_file = nil
 
 OptionParser.parse do |parser|
@@ -16,10 +19,16 @@ OptionParser.parse do |parser|
   parser.on("-l ADDRESS", "--listen ADDRESS", "Default: #{address}") { |value| address = value }
   parser.on("-p PORT", "--port PORT", "Default: #{port}") { |value| port = value.to_i }
   parser.on("--authorized-keys FILE", "For all users, instead of ~/.ssh/authorized_keys") { |value| keys_file = value }
+  parser.on("--permit-root-login", "Allow root to log in") { permit_root = true }
+  parser.on("--max-connections NUMBER", "Default: #{max_connections}") { |value| max_connections = value.to_i }
+  parser.on("--max-sessions NUMBER", "Default: #{max_sessions}") { |value| max_sessions = value.to_i }
   parser.on("--log-file FILE", "Archived as FILE.1.gz to FILE.5.gz every 10 MB, default: the output") { |value| log_file = value }
   parser.unknown_args { |args| abort "Unknown argument: #{args.first}" unless args.empty? }
   parser.on("-h", "--help", "Show this help") { puts parser; exit }
 end
+
+abort "--max-connections must be positive" unless max_connections > 0
+abort "--max-sessions must be positive" unless max_sessions > 0
 
 Log4cr.configure do |config|
   layout = Log4cr::PatternLayout.new("%d %-5p %m%n")
@@ -37,15 +46,18 @@ end
 
 path = host_key_file
 abort "--host-key is required" unless path
-unless File.exists?(path)
-  File.write(path, Ciphr::SSH::HostKey.generate.to_slice, perm: 0o600)
+host_key = begin
+  Ciphr::SSHD::Login.host_key(path)
+rescue ex : File::Error | Ciphr::SSH::InvalidKey
+  abort "Cannot load host key #{path}: #{ex.message}"
 end
-host_key = Ciphr::SSH::HostKey.new(File.open(path, &.getb_to_end))
 
 server = Ciphr::SSHD::Server.new(host_key)
 server.terminals = true
 server.subsystems = ["sftp"]
-server.authenticate { |user, key| Ciphr::SSHD::Login.authorized?(user, key, keys_file) }
+server.max_connections = max_connections
+server.max_sessions = max_sessions
+server.authenticate { |user, key| Ciphr::SSHD::Login.authorized?(user, key, keys_file, permit_root: permit_root) }
 server.handle { |session| Ciphr::SSHD::Login.run(session) }
 
 listener = TCPServer.new(address, port)

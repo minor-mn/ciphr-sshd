@@ -217,6 +217,148 @@ describe Ciphr::SSHD::Server do
     end
   end
 
+  it "limits authenticated connections in total and per user" do
+    server = Ciphr::SSHD::Server.new(HOST_KEY)
+    server.max_connections = 2
+    server.max_connections_per_user = 1
+    allowed = public_key(SIGNER)
+    server.authenticate { |user, key| user.in?("alice", "bob", "carol") && key == allowed }
+    server.handle { |session| handle(session) }
+    listener = TCPServer.new("127.0.0.1", 0)
+    spawn { server.listen(listener) }
+
+    connect = ->(user : String) do
+      socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
+      socket.tcp_nodelay = true
+      socket.read_timeout = 5.seconds
+      TestClient.new(socket).tap do |client|
+        client.handshake
+        client.request_authentication
+        client.write_packet(client.signed_request(SIGNER, user))
+      end
+    end
+
+    clients = [] of TestClient
+    begin
+      alice = connect.call("alice")
+      clients << alice
+      alice.expect(Message::USERAUTH_SUCCESS)
+
+      # Per-user limit (1)
+      alice2 = connect.call("alice")
+      clients << alice2
+      alice2.disconnect_reason.should eq 12
+
+      bob = connect.call("bob")
+      clients << bob
+      bob.expect(Message::USERAUTH_SUCCESS)
+
+      # Server-wide limit (2)
+      carol = connect.call("carol")
+      clients << carol
+      carol.disconnect_reason.should eq 12
+
+      # Releasing alice lets alice log in again.
+      alice.close
+      20.times do
+        sleep 10.milliseconds
+        retry_alice = connect.call("alice")
+        clients << retry_alice
+        message = retry_alice.read_packet
+        if message[0] == Message::USERAUTH_SUCCESS
+          retry_alice.exec(retry_alice.open_session, "ok")
+          retry_alice.finish[0].should eq "alice: ok\n"
+          break
+        end
+        raise "failed to reconnect after slot release" if clients.size > 15
+      end
+    ensure
+      clients.each(&.close)
+      server.close
+    end
+  end
+
+  it "limits total sessions across connections and releases them on close or disconnect" do
+    server = Ciphr::SSHD::Server.new(HOST_KEY)
+    server.max_sessions = 3
+    allowed = public_key(SIGNER)
+    server.authenticate { |_, key| key == allowed }
+    server.handle { |session| handle(session) }
+    listener = TCPServer.new("127.0.0.1", 0)
+    spawn { server.listen(listener) }
+
+    connect = -> do
+      socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
+      socket.tcp_nodelay = true
+      socket.read_timeout = 5.seconds
+      TestClient.new(socket).tap do |client|
+        client.handshake
+        client.login(SIGNER)
+      end
+    end
+
+    first = second = nil
+    begin
+      first = connect.call
+      second = connect.call
+
+      cat_channel = first.open_session(0)
+      first.exec(cat_channel, "cat")
+      first.open_session(1) # unstarted session
+      second.open_session(0)
+
+      expect_raises(TestClient::Error, "got 92") { second.open_session(1) }
+
+      # Abruptly drop `first` without CHANNEL_CLOSE; both its started and
+      # unstarted session slots must be reclaimed.
+      first.close
+      opened = false
+      40.times do
+        sleep 10.milliseconds
+        second.write_packet(Ciphr::SSH::Writer.build(Message::CHANNEL_OPEN) do |w|
+          w.string("session")
+          {1, 1 << 20, 1 << 15}.each { |v| w.uint32(v) }
+        end)
+        reply = second.read
+        if reply[0] == Message::CHANNEL_OPEN_CONFIRMATION
+          opened = true
+          break
+        end
+      end
+      opened.should be_true
+      second.open_session(2)
+      expect_raises(TestClient::Error, "got 92") { second.open_session(3) }
+    ensure
+      first.try &.close
+      second.try &.close
+      server.close
+    end
+  end
+
+  it "closes idle authenticated connections when idle_timeout is set" do
+    server = Ciphr::SSHD::Server.new(HOST_KEY)
+    server.idle_timeout = 80.milliseconds
+    allowed = public_key(SIGNER)
+    server.authenticate { |_, key| key == allowed }
+    server.handle { |session| handle(session) }
+    listener = TCPServer.new("127.0.0.1", 0)
+    spawn { server.listen(listener) }
+
+    socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
+    socket.tcp_nodelay = true
+    socket.read_timeout = 2.seconds
+    client = TestClient.new(socket)
+    begin
+      client.handshake
+      client.login(SIGNER)
+      sleep 150.milliseconds
+      expect_raises(TestClient::Error, "connection closed") { client.read_packet }
+    ensure
+      client.close
+      server.close
+    end
+  end
+
   it "rejects other channels and requests" do
     with_login do |client|
       client.write_packet(Ciphr::SSH::Writer.build(Message::CHANNEL_OPEN) do |w|

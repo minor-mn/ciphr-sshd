@@ -153,11 +153,44 @@ describe Ciphr::SSHD::SFTP do
     end
   end
 
-  it "limits the size of reads" do
+  it "limits the size of reads and reuses the read buffer safely" do
     with_sftp do |client, directory|
       path = File.join(directory, "file")
-      File.write(path, Bytes.new(300_000, 1_u8))
-      client.read_file(client.open(path, 0x01), 0, UInt32::MAX).not_nil!.size.should eq 255 * 1024
+      expected = Bytes.new(600_000) { |i| ((i * 31 + 7) & 0xff).to_u8 }
+      File.write(path, expected)
+
+      handle = client.open(path, 0x01)
+      first = client.read_file(handle, 0, UInt32::MAX).not_nil!
+      first.size.should eq 255 * 1024
+      first.should eq expected[0, 255 * 1024]
+
+      small = client.read_file(handle, 123, 77).not_nil!
+      small.should eq expected[123, 77]
+
+      tail_offset = 600_000 - 1024
+      tail = client.read_file(handle, tail_offset, 50_000).not_nil!
+      tail.should eq expected[tail_offset, 1024]
+
+      client.read_file(handle, 600_000, 100).should be_nil
+      client.close(handle).should eq OK
+    end
+  end
+
+  it "limits open file and directory handles" do
+    with_sftp do |client, directory|
+      file_path = File.join(directory, "file")
+      File.write(file_path, "x")
+
+      handles = Array.new(50) { client.open(file_path, 0x01) }
+      handles.concat(Array.new(50) { client.handle(11, &.string(directory)) })
+
+      client.status(3) { |w| client.open_arguments(w, file_path, 0x01) }.should eq FAILURE
+      client.status(11, &.string(directory)).should eq FAILURE
+
+      client.close(handles.pop).should eq OK
+      extra = client.handle(11, &.string(directory))
+      client.close(extra).should eq OK
+      handles.each { |h| client.close(h).should eq OK }
     end
   end
 

@@ -42,6 +42,7 @@ module Ciphr::SSHD
     # The oldest first
     @logins = [] of {ServerTransport, Connection}
     @logins_mutex = Mutex.new
+    @limits : Connection::Limits?
 
     # Whether clients may request a terminal. They then send each key as it is
     # typed and leave echo and line editing to the block of `#handle`.
@@ -51,8 +52,27 @@ module Ciphr::SSHD
     # `Session#subsystem`.
     property subsystems = [] of String
 
+    # Maximum number of authenticated connections at the same time.
+    property max_connections = 10
+
+    # Maximum number of authenticated connections per user, or `nil` for no
+    # separate per-user limit.
+    property max_connections_per_user : Int32? = nil
+
+    # Maximum number of open sessions across all connections at the same time.
+    property max_sessions = 20
+
+    # Time without traffic after which an authenticated connection is closed, or
+    # `nil` for no limit.
+    property idle_timeout : Time::Span? = nil
+
     # Clients remember the public key of *host_key*, so keep it.
     def initialize(@host_key : SSH::HostKey)
+      @limits = Connection::Limits.new(
+        -> { @max_connections },
+        -> { @max_connections_per_user },
+        -> { @max_sessions },
+      )
     end
 
     # Sets the block that decides whether *user* may log in with a key. The
@@ -105,16 +125,17 @@ module Ciphr::SSHD
       socket.tcp_keepalive_interval = KEEPALIVE_INTERVAL
       socket.tcp_keepalive_count = KEEPALIVE_COUNT
       transport = ServerTransport.new(socket, @host_key)
-      connection = Connection.new(transport, authenticator, handler, terminals?, subsystems, peer: socket.remote_address.to_s)
+      peer = socket.remote_address.to_s
+      connection = Connection.new(transport, authenticator, handler, terminals?, subsystems, peer: peer, limits: @limits)
 
-      limit_login(transport, connection)
+      watch_connection(transport, connection, peer)
       connection.run
     rescue ex
       logger.error("Connection failed", exception: ex)
       socket.close
     end
 
-    private def limit_login(transport : ServerTransport, connection : Connection) : Nil
+    private def watch_connection(transport : ServerTransport, connection : Connection, peer : String) : Nil
       oldest = @logins_mutex.synchronize do
         @logins << {transport, connection}
         @logins.shift if @logins.size > MAX_LOGINS
@@ -131,6 +152,28 @@ module Ciphr::SSHD
           transport.close
         end
         @logins_mutex.synchronize { @logins.reject! { |_, other| other.same?(connection) } }
+
+        if (idle = @idle_timeout) && connection.authenticated?
+          watch_idle(transport, connection, idle, peer)
+        end
+      end
+    end
+
+    private def watch_idle(transport : ServerTransport, connection : Connection, idle : Time::Span, peer : String) : Nil
+      loop do
+        elapsed = Time.instant - transport.last_activity
+        remaining = idle - elapsed
+        if remaining <= Time::Span.zero
+          logger.info("Idle timeout, closed connection from {}", peer)
+          transport.close
+          break
+        end
+
+        select
+        when connection.ended.receive?
+          break
+        when timeout(remaining)
+        end
       end
     end
   end
