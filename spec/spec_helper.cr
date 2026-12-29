@@ -1,4 +1,5 @@
 require "../src/ciphr-sshd"
+require "../src/ciphr-sshd/config"
 require "../src/ciphr-sshd/login"
 
 # The specs start themselves again to become a shell. This comes before

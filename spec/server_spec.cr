@@ -63,6 +63,13 @@ ensure
   Log4cr::Configurator.configure(Log4cr::DefaultConfiguration.new)
 end
 
+describe Ciphr::SSHD::Config do
+  it "uses the default port when configured as 0" do
+    Ciphr::SSHD::Config.port(0).should eq 2222
+    Ciphr::SSHD::Config.port(20022).should eq 20022
+  end
+end
+
 describe Ciphr::SSHD::Server do
   it "logs logins and rejected keys" do
     log = logged do
