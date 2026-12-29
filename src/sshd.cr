@@ -1,11 +1,12 @@
 require "option_parser"
 require "./ciphr-sshd"
+require "./ciphr-sshd/config"
 require "./ciphr-sshd/login"
 
 Ciphr::SSHD::Login.init
 
 address = "0.0.0.0"
-port = 2222
+port = Ciphr::SSHD::Config.port
 host_key_file = nil
 keys_file = nil
 permit_root = false
