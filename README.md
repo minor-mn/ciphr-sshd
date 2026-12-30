@@ -31,6 +31,13 @@ output. Every 10 MB, it is archived as `FILE.1.gz`, up to `FILE.5.gz`.
 Clients have two minutes to log in, and at most 100 connections can wait for that: a
 further one ends the oldest. Clients that vanish are disconnected after 15 minutes.
 
+With `--http3`, the server also takes clients over HTTP/3 on the UDP port of the same
+number, as the program ssh3 has it in its version 0.1.7. This is experimental, and
+needs a CPU with AES. The connections over TCP do not depend on it: if the UDP port
+cannot be used or the certificate cannot be read, only HTTP/3 is off. The certificate
+is one that the server signs for its host key, or the one that is set in
+`src/ciphr-sshd/config.cr`.
+
 Not supported: passwords, PAM, login records (`last`), and forwarding of ports,
 agents and X11.
 

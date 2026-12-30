@@ -7,6 +7,9 @@ require "../src/ciphr-sshd/login"
 Ciphr::SSHD::Login.init
 
 require "spec"
+
+# A checkout does not keep that only the owner may read them.
+Dir.glob("#{__DIR__}/fixtures/tls/key*.pem") { |path| File.chmod(path, 0o600) }
 require "./support/*"
 
 def public_key(signer : Ed25519Signer) : Ciphr::SSH::PublicKey

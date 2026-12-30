@@ -184,7 +184,7 @@ module Ciphr::SSHD
         when 'C', 'D'
           match = /\A[CD]([0-7]{4}) (\d{1,18}) (.+)\z/m.match(line) || protocol_error("header")
           mode, size, name = match[1].to_u32(8), match[2].to_u64, match[3]
-          protocol_error("unexpected file name") if name.includes?('/') || name.in?(".", "..")
+          protocol_error("unexpected file name") if name.includes?('/') || name.includes?('\0') || name.in?(".", "..")
 
           path = directory ? File.join(target, name) : target
           if line[0] == 'D'

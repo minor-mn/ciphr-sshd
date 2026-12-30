@@ -140,31 +140,73 @@ module Ciphr::SSHD
     # belong to the expected owner or root and must not be writable for others.
     # Root may only log in when *permit_root* is `true`.
     def self.authorized?(name : String, key : SSH::PublicKey, keys_file : String? = nil, *, permit_root : Bool = false) : Bool
-      return false unless user = find_user(name)
-      return false if user.id.to_u32 == 0 && !permit_root
-      return false unless possible?(user)
+      keys = read_authorized(name, keys_file, permit_root)
+      contains_key?(keys, key.type.to_slice, Base64.strict_encode(key.blob).to_slice)
+    end
+
+    # The most keys of one user to try for a login over HTTP/3.
+    MAX_KEYS = 32
+
+    # Returns the Ed25519 keys that `.authorized?` is true for, at most
+    # `MAX_KEYS`. A login over HTTP/3 does not tell which key has signed it, so
+    # that the server tries these.
+    def self.authorized_keys(name : String, keys_file : String? = nil, *, permit_root : Bool = false) : Array(SSH::PublicKey)
+      keys = [] of SSH::PublicKey
+      type = SSH::PublicKey::ED25519.to_slice
+      rest = read_authorized(name, keys_file, permit_root)
+      # In bytes, as `.authorized?` reads them: a comment may be in any
+      # encoding.
+      until rest.empty? || keys.size >= MAX_KEYS
+        newline = rest.index(0x0a_u8) || rest.size
+        line = trim_leading_space(rest[0, newline])
+        rest += Math.min(newline + 1, rest.size)
+        next unless line.size > type.size && line[0, type.size] == type && ascii_space?(line[type.size])
+
+        encoded = trim_leading_space(line + type.size)
+        encoded = encoded[0, encoded.index { |byte| ascii_space?(byte) } || encoded.size]
+        next if encoded.empty? || encoded.any? { |byte| byte >= 0x80 }
+        begin
+          key = SSH::PublicKey.parse("#{SSH::PublicKey::ED25519} #{String.new(encoded)}")
+          keys << key if key.type == SSH::PublicKey::ED25519 && !keys.includes?(key)
+        rescue SSH::InvalidKey | Base64::Error
+        end
+      end
+      keys
+    end
+
+    # The content of the file with the keys of the user, empty if there is none
+    # that may be used.
+    private def self.read_authorized(name : String, keys_file : String?, permit_root : Bool) : Bytes
+      none = Bytes.empty
+      return none unless user = find_user(name)
+      return none if user.id.to_u32 == 0 && !permit_root
+      return none unless possible?(user)
 
       if keys_file
         owner_uid = LibCiphrLogin.geteuid
-        return false unless directory_private?(File.dirname(keys_file), owner_uid)
+        return none unless directory_private?(File.dirname(keys_file), owner_uid)
       else
         owner_uid = user.id.to_u32
         directory = File.join(user.home_directory, ".ssh")
         keys_file = File.join(directory, "authorized_keys")
-        return false unless directory_private?(user.home_directory, owner_uid) && directory_private?(directory, owner_uid)
+        # The home is in a directory of root. What is in it is of the user,
+        # who may put links there: to a device that does something when it is
+        # opened, for example. Those are not followed.
+        return none unless directory_private?(user.home_directory, owner_uid) &&
+                           directory_private?(directory, owner_uid, follow: false)
+        return read_keys(keys_file, owner_uid, follow: false) || none
       end
 
-      return false unless keys = read_keys(keys_file, owner_uid)
-      contains_key?(keys, key.type.to_slice, Base64.strict_encode(key.blob).to_slice)
+      read_keys(keys_file, owner_uid) || none
     rescue File::NotFoundError
-      false
+      Bytes.empty
     rescue ex : File::Error
       logger.warn("Cannot read the keys of {}: {}", name, ex.message)
-      false
+      Bytes.empty
     end
 
-    private def self.directory_private?(path : String, owner_uid : UInt32) : Bool
-      return false unless attributes = Posix.stat?(path)
+    private def self.directory_private?(path : String, owner_uid : UInt32, follow : Bool = true) : Bool
+      return false unless attributes = Posix.stat?(path, follow)
       return false unless attributes.directory?
       private?(path, attributes, owner_uid)
     end
@@ -174,14 +216,16 @@ module Ciphr::SSHD
     #
     # Checks the open file, because the user may replace it at any time. Opening
     # a named pipe would otherwise stop the whole server.
-    private def self.read_keys(path : String, owner_uid : UInt32) : Bytes?
-      read_regular_file(path, MAX_KEYS_SIZE) do |attributes|
+    private def self.read_keys(path : String, owner_uid : UInt32, follow : Bool = true) : Bytes?
+      read_regular_file(path, MAX_KEYS_SIZE, follow) do |attributes|
         return unless private?(path, attributes, owner_uid)
       end
     end
 
-    private def self.read_regular_file(path : String, max_size : Int, & : Posix::Attributes ->) : Bytes
-      file = Posix::Descriptor.new(path, LibC::O_RDONLY | LibC::O_NONBLOCK | LibC::CIPHR_O_NOCTTY)
+    private def self.read_regular_file(path : String, max_size : Int, follow : Bool = true, & : Posix::Attributes ->) : Bytes
+      flags = LibC::O_RDONLY | LibC::O_NONBLOCK | LibC::CIPHR_O_NOCTTY
+      flags |= LibC::O_NOFOLLOW unless follow
+      file = Posix::Descriptor.new(path, flags)
       begin
         attributes = file.attributes
         raise File::Error.new("Not a regular file", file: path) unless attributes.file?
@@ -255,6 +299,9 @@ module Ciphr::SSHD
                  run_with_pipes(session, user, env)
                end
       session.exit_status = status.normal_exit? ? status.exit_code : 128 + signal(status)
+      unless status.normal_exit?
+        session.exit_signal = Signal.from_value?(signal(status)).try(&.to_s) || ""
+      end
     end
 
     private def self.signal(status : Process::Status) : Int32

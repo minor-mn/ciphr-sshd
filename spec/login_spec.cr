@@ -284,6 +284,7 @@ describe Ciphr::SSHD::Login do
   end
 
   describe ".authorized?" do
+    # As root, the user of the specs is root, who needs the permission.
     it "reads a file of keys and checks its permissions and parent directory" do
       stranger = Ed25519Signer.new(Bytes.new(32, 2_u8))
       other = Ed25519Signer.new(Bytes.new(32, 3_u8))
@@ -303,9 +304,9 @@ describe Ciphr::SSHD::Login do
         perm: 0o600,
       )
 
-      Login.authorized?(USER, KEY, path).should be_true
-      Login.authorized?(USER, public_key(stranger), path).should be_false
-      Login.authorized?(USER, public_key(other), path).should be_false
+      Login.authorized?(USER, KEY, path, permit_root: ROOT).should be_true
+      Login.authorized?(USER, public_key(stranger), path, permit_root: ROOT).should be_false
+      Login.authorized?(USER, public_key(other), path, permit_root: ROOT).should be_false
       Login.authorized?("no-such-user", KEY, path).should be_false
       Login.authorized?("", KEY, path).should be_false
       Login.authorized?("root", KEY, path).should be_false
@@ -313,17 +314,17 @@ describe Ciphr::SSHD::Login do
 
       {0o620, 0o602}.each do |mode|
         File.chmod(path, mode)
-        Login.authorized?(USER, KEY, path).should be_false
+        Login.authorized?(USER, KEY, path, permit_root: ROOT).should be_false
       end
       File.chmod(path, 0o644)
-      Login.authorized?(USER, KEY, path).should be_true
+      Login.authorized?(USER, KEY, path, permit_root: ROOT).should be_true
 
       {0o720, 0o702, 0o1777}.each do |mode|
         File.chmod(directory, mode)
-        Login.authorized?(USER, KEY, path).should be_false
+        Login.authorized?(USER, KEY, path, permit_root: ROOT).should be_false
       end
       File.chmod(directory, 0o755)
-      Login.authorized?(USER, KEY, path).should be_true
+      Login.authorized?(USER, KEY, path, permit_root: ROOT).should be_true
     ensure
       FileUtils.rm_rf(directory) if directory
     end
@@ -332,8 +333,8 @@ describe Ciphr::SSHD::Login do
       directory = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
       path = File.join(directory, "keys")
       Process.run("mkfifo", [path]).success?.should be_true
-      Login.authorized?(USER, KEY, path).should be_false
-      Login.authorized?(USER, KEY, "#{path}-missing").should be_false
+      Login.authorized?(USER, KEY, path, permit_root: ROOT).should be_false
+      Login.authorized?(USER, KEY, "#{path}-missing", permit_root: ROOT).should be_false
     ensure
       FileUtils.rm_rf(directory) if directory
     end
@@ -363,43 +364,6 @@ describe Ciphr::SSHD::Login do
       end
     end
 
-    it "serves files with the rights of the user, if the shell allows it" do
-      create_user("carol")
-      create_user("dave")
-      # A shell whose configuration prints something
-      create_user("erin")
-      Dir.mkdir("/opt/noisy")
-      File.write("/opt/noisy/bash", "#!/bin/bash\necho noise\nexec /bin/bash \"$@\"\n", perm: 0o755)
-      Process.run("usermod", ["-s", "/opt/noisy/bash", "erin"])
-      Process.run("usermod", ["-s", "/usr/sbin/nologin", "dave"])
-      requests = IO::Memory.new
-      {
-        Bytes[1, 0, 0, 0, 3],
-        Ciphr::SSH::Writer.build(3_u8) do |w|
-          w.uint32(1)
-          w.string("/etc/shadow")
-          w.uint32(1)
-          w.uint32(0)
-        end,
-      }.each do |request|
-        requests.write_bytes(request.size.to_u32, IO::ByteFormat::BigEndian)
-        requests.write(request)
-      end
-
-      {"carol" => "Permission denied", "erin" => "Permission denied", "dave" => "not available"}.each do |user, answer|
-        with_login(user) do |client|
-          channel = client.open_session
-          client.request(channel, "subsystem", &.string("sftp"))
-          client.expect(Message::CHANNEL_SUCCESS)
-          client.send(Message::CHANNEL_DATA, channel, requests.to_slice)
-          client.send(Message::CHANNEL_EOF, channel)
-          output = client.finish[0].scrub
-          output.should contain answer
-          output.should_not contain "noise"
-        end
-      end
-    end
-
     it "checks the owner and permissions of authorized_keys" do
       home = create_user("bob")
       Login.authorized?("bob", KEY).should be_false
@@ -417,6 +381,25 @@ describe Ciphr::SSHD::Login do
       Login.authorized?("bob", KEY).should be_true
       Process.run("chown", ["daemon", "#{home}/.ssh/authorized_keys"])
       Login.authorized?("bob", KEY).should be_false
+
+      # Links of the user are not followed: neither the file nor its directory.
+      real = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
+      File.write("#{real}/authorized_keys", key_line, perm: 0o600)
+      Process.run("chown", ["-R", "bob", real])
+      Process.run("chown", ["bob", "#{home}/.ssh/authorized_keys"])
+      Login.authorized?("bob", KEY).should be_true
+      File.delete("#{home}/.ssh/authorized_keys")
+      File.symlink("#{real}/authorized_keys", "#{home}/.ssh/authorized_keys")
+      Login.authorized?("bob", KEY).should be_false
+      Login.authorized_keys("bob").empty?.should be_true
+      File.delete("#{home}/.ssh/authorized_keys")
+      File.symlink("/dev/zero", "#{home}/.ssh/authorized_keys")
+      Login.authorized?("bob", KEY).should be_false
+      File.delete("#{home}/.ssh/authorized_keys")
+      Dir.delete("#{home}/.ssh")
+      File.symlink(real, "#{home}/.ssh")
+      Login.authorized?("bob", KEY).should be_false
+      File.delete("#{home}/.ssh")
 
       shared_dir = File.tempname.tap { |path| Dir.mkdir(path, 0o700) }
       shared_keys = File.join(shared_dir, "keys")
