@@ -2,6 +2,10 @@ require "log4cr"
 require "socket"
 require "./connection"
 require "./server_transport"
+require "./ssh3"
+require "./certificate"
+require "./http3"
+require "ciphr-tls/certificate"
 
 module Ciphr::SSHD
   # An SSH server for clients with Ed25519 keys.
@@ -37,7 +41,14 @@ module Ciphr::SSHD
 
     @authenticator : Connection::Authenticator?
     @handler : Connection::Handler?
+    @keys : SSH3::Keys?
     @listener : TCPServer?
+    @http3 : QUIC::Server?
+    @self_signed = [] of Bytes
+
+    # The clients over HTTP/3 that have not logged in yet, the oldest first
+    @http3_logins = [] of HTTP3
+    @identity_failed = Time::Span.zero
 
     # The oldest first
     @logins = [] of {ServerTransport, Connection}
@@ -89,6 +100,42 @@ module Ciphr::SSHD
       @handler = Connection::Handler.new { |session| block.call(session); nil }
     end
 
+    # Sets the block that returns the keys that *user* may log in with, for
+    # clients over HTTP/3. They do not tell which key they have, so that the
+    # server tries these. The block of `#authenticate` is asked about each, too.
+    def authorized_keys(&block : String -> Array(SSH::PublicKey)) : Nil
+      @keys = block
+    end
+
+    # The name in the certificate that the server signs itself. Clients of ssh3
+    # ask for it.
+    SELF_SIGNED_NAME = "selfsigned.ssh3"
+
+    # Returns the certificates and the key for TLS, for each new connection
+    # over HTTP/3: those of *configured*, or else a certificate for the host
+    # key that is the same each time, so that clients can remember it.
+    #
+    # :nodoc:
+    def tls_identity(configured : Certificate = Certificate.none) : {Array(Bytes), P256::PrivateKey}
+      return {configured.chain, P256::PrivateKey.new(configured.key)} unless configured.empty?
+      key = P256::PrivateKey.new(@host_key.to_slice)
+      @self_signed = [TLS::Certificate.self_signed(key, [SELF_SIGNED_NAME])] if @self_signed.empty?
+      {@self_signed, key}
+    end
+
+    # Returns what handles the requests and the streams of one client over
+    # HTTP/3, with the limits of this server. Connections over TCP are not
+    # affected by what happens there.
+    #
+    # :nodoc:
+    def conversation(peer : String) : SSH3::Conversation
+      authenticator = @authenticator || raise ArgumentError.new("no authenticate block")
+      handler = @handler || raise ArgumentError.new("no handle block")
+      keys = @keys || raise ArgumentError.new("no authorized_keys block")
+      limits = @limits || raise ArgumentError.new("no limits")
+      SSH3::Conversation.new(authenticator, keys, handler, terminals?, subsystems, limits: limits, peer: peer)
+    end
+
     # Accepts connections until `#close` is called.
     def listen(host : String, port : Int) : Nil
       listen(TCPServer.new(host, port))
@@ -113,9 +160,77 @@ module Ciphr::SSHD
       end
     end
 
-    # Stops accepting connections. Open ones continue.
+    # Stops accepting connections. Open ones over TCP continue, those over
+    # HTTP/3 end with their socket.
     def close : Nil
       @listener.try &.close
+      @http3.try &.close
+    end
+
+    # Takes clients over HTTP/3 on *socket* until `#close` is called, beside
+    # those of `#listen`: nothing that happens here ends or refuses a
+    # connection over TCP, and the connections over TCP do not count against
+    # those that have not logged in here.
+    #
+    # The block returns the certificate for each new client, see
+    # `Config.certificate`. Without one, the server signs a certificate
+    # itself. If the block raises, that client gets no answer.
+    #
+    # Raises `IO::Error` if the CPU has no AES, which QUIC needs.
+    def listen_http3(socket : UDPSocket, &certificate : -> Certificate) : Nil
+      raise ArgumentError.new("no authorized_keys block") unless @keys
+      conversation("unknown") # raises without the other blocks
+      # Room for those that have logged in, those that have not, and as many
+      # whose handshake is not complete: these are gone after ten seconds.
+      quic = QUIC::Server.new(socket, [QUIC::HTTP3::PROTOCOL], 2 * MAX_LOGINS + max_connections) do
+        identity(certificate)
+      end
+      @http3 = quic
+      loop do
+        connection = begin
+          quic.accept
+        rescue IO::Error
+          break
+        end
+        spawn serve_http3(quic, connection)
+      end
+    end
+
+    # :ditto:
+    def listen_http3(socket : UDPSocket) : Nil
+      listen_http3(socket) { Certificate.none }
+    end
+
+    private def identity(certificate : -> Certificate) : {Array(Bytes), P256::PrivateKey}
+      tls_identity(certificate.call)
+    rescue ex
+      # Not for each packet of each client
+      now = Time.instant - STARTED
+      if @identity_failed == Time::Span.zero || now - @identity_failed > 1.minute
+        @identity_failed = now
+        logger.error("No certificate for HTTP/3, clients over TCP are not affected", exception: ex)
+      end
+      raise ex
+    end
+
+    private STARTED = Time.instant
+
+    private def serve_http3(quic : QUIC::Server, connection : QUIC::Connection) : Nil
+      peer = begin
+        quic.address(connection).to_s
+      rescue IO::Error
+        "unknown"
+      end
+      http = HTTP3.new(connection, conversation(peer), peer)
+      watch_http3(http)
+      begin
+        http.run(LOGIN_TIMEOUT, @idle_timeout || Time::Span.zero)
+      ensure
+        @logins_mutex.synchronize { @http3_logins.reject!(&.same?(http)) }
+      end
+    rescue ex
+      logger.error("Connection over HTTP/3 failed", exception: ex)
+      connection.close
     end
 
     private def serve(socket : TCPSocket, authenticator, handler) : Nil
@@ -135,6 +250,20 @@ module Ciphr::SSHD
       socket.close
     end
 
+    # As `#watch_connection`: a further client without a login ends the
+    # oldest one, so that nobody can keep the others out.
+    private def watch_http3(http : HTTP3) : Nil
+      oldest = @logins_mutex.synchronize do
+        @http3_logins.reject! { |other| other.authenticated? || other.closed? }
+        @http3_logins << http
+        @http3_logins.shift if @http3_logins.size > MAX_LOGINS
+      end
+      if oldest && !oldest.authenticated?
+        logger.info("Too many connections over HTTP/3 without a login, closed the oldest")
+        oldest.close
+      end
+    end
+
     private def watch_connection(transport : ServerTransport, connection : Connection, peer : String) : Nil
       oldest = @logins_mutex.synchronize do
         @logins << {transport, connection}
@@ -149,7 +278,8 @@ module Ciphr::SSHD
         select
         when connection.login_ended.receive?
         when timeout(LOGIN_TIMEOUT)
-          transport.close
+          # Not one that has logged in at this moment
+          transport.close unless connection.authenticated?
         end
         @logins_mutex.synchronize { @logins.reject! { |_, other| other.same?(connection) } }
 

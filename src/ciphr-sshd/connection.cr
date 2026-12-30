@@ -87,7 +87,7 @@ module Ciphr::SSHD
     # Closed when the connection ends.
     getter ended = ::Channel(Nil).new
 
-    @sessions = {} of UInt32 => Session
+    @sessions = {} of UInt32 => ChannelSession
     @running_handlers = Set(UInt32).new
     @connection_ended = false
     @sessions_mutex = Mutex.new
@@ -277,7 +277,7 @@ module Ciphr::SSHD
 
       return reject_channel(peer_id, UNKNOWN_CHANNEL_TYPE, "unknown channel type") unless type == "session"
 
-      session = Session.new(@transport, peer_id, user, key, window, max_packet_size)
+      session = ChannelSession.new(@transport, peer_id, user, key, window, max_packet_size)
       id = @sessions_mutex.synchronize do
         next nil if @connection_ended || @sessions.size >= MAX_SESSIONS
         next nil if (limits = @limits) && !limits.acquire_session
@@ -291,8 +291,8 @@ module Ciphr::SSHD
       @transport.reply(SSH::Writer.build(SSH::Message::CHANNEL_OPEN_CONFIRMATION) do |w|
         w.uint32(peer_id)
         w.uint32(id)
-        w.uint32(Session::WINDOW_SIZE)
-        w.uint32(Session::MAX_DATA_SIZE)
+        w.uint32(ChannelSession::WINDOW_SIZE)
+        w.uint32(ChannelSession::MAX_DATA_SIZE)
       end)
     end
 
@@ -316,7 +316,7 @@ module Ciphr::SSHD
       spawn { session.finish } unless session.started?
     end
 
-    private def handle_request(id : UInt32, session : Session, reader : SSH::Reader) : Nil
+    private def handle_request(id : UInt32, session : ChannelSession, reader : SSH::Reader) : Nil
       type = reader.text
       wants_reply = reader.bool
 
@@ -360,7 +360,7 @@ module Ciphr::SSHD
       end
     end
 
-    private def run_handler(id : UInt32, session : Session) : Nil
+    private def run_handler(id : UInt32, session : ChannelSession) : Nil
       begin
         @handler.call(session)
       rescue ex : IO::Error
@@ -381,11 +381,11 @@ module Ciphr::SSHD
       @limits.try &.release_sessions if removed
     end
 
-    private def session(reader : SSH::Reader) : Session
+    private def session(reader : SSH::Reader) : ChannelSession
       session(reader.uint32)
     end
 
-    private def session(id : UInt32) : Session
+    private def session(id : UInt32) : ChannelSession
       @sessions_mutex.synchronize { @sessions[id]? } || raise SSH::ProtocolError.new("unknown channel")
     end
   end
