@@ -1,21 +1,25 @@
 require "base64"
 require "ciphr/p256/private_key"
+require "ciphr/p384/private_key"
 require "log4cr"
 
 module Ciphr::SSHD
   # A certificate with its chain and its private key, which belong together.
   #
   # *chain* is in DER format, the certificate of the server first. *key* is the
-  # secret of an ECDSA key on the curve P-256, 32 bytes. Both are empty if no
-  # certificate is configured.
+  # secret of an ECDSA key on the curve P-256, 32 bytes, or P-384, 48 bytes.
+  # Both are empty if no certificate is configured.
   struct Certificate
     getter chain : Array(Bytes)
     getter key : Bytes
 
-    # The algorithm of a key for ECDSA on P-256, in DER: the object identifiers
-    # of id-ecPublicKey and prime256v1.
-    private CURVE     = "06082a8648ce3d030107".hexbytes
-    private ALGORITHM = "06072a8648ce3d0201".hexbytes + CURVE
+    # The algorithm of a key for ECDSA, in DER: the object identifier of
+    # id-ecPublicKey, and then the one of the curve. These are prime256v1 and
+    # secp384r1, with the bytes of their keys.
+    private EC_KEY = "06072a8648ce3d0201".hexbytes
+    private CURVES = {"06082a8648ce3d030107".hexbytes => 32, "06052b81040022".hexbytes => 48}
+
+    private UNSUPPORTED = "not an ECDSA key on P-256 or P-384"
 
     private SEQUENCE     = 0x30_u8
     private INTEGER      = 0x02_u8
@@ -64,13 +68,26 @@ module Ciphr::SSHD
       chain.each { |der| check_whole(der, certificate_path) }
       key = read_key(key_path)
 
-      public_key = P256::PrivateKey.new(key).public_key
+      public_key = new(chain, key).private_key.public_key
       unless public_point(chain[0], certificate_path) == Slice.join({Bytes[4], public_key.x, public_key.y})
         raise ArgumentError.new("#{key_path} is not the private key of #{certificate_path}")
       end
       new(chain, key)
-    rescue P256::InvalidPrivateKey
+    rescue P256::InvalidPrivateKey | P384::InvalidPrivateKey
       raise ArgumentError.new("invalid private key in #{key_path}")
+    end
+
+    # The key for TLS: its size tells its curve.
+    #
+    # Raises `P256::InvalidPrivateKey` or `P384::InvalidPrivateKey` if it is none.
+    def private_key : P256::PrivateKey | P384::PrivateKey
+      @key.size == 48 ? P384::PrivateKey.new(@key) : P256::PrivateKey.new(@key)
+    end
+
+    # The bytes of a key on the curve of *algorithm*, 0 if it is not supported.
+    private def self.key_size(algorithm : Bytes) : Int32
+      CURVES.each { |curve, size| return size if algorithm == EC_KEY + curve }
+      0
     end
 
     # Like `.load`, for each new handshake. Reads the files again only when the
@@ -154,26 +171,31 @@ module Ciphr::SSHD
           # The second version may have a public key at the end.
           raise Malformed.new unless version == Bytes[0] || version == Bytes[1]
           algorithm, rest = content(rest, SEQUENCE)
-          raise ArgumentError.new("the private key in #{path} is not an ECDSA key on P-256") unless algorithm == ALGORITHM
-          return ec_key(content(rest, OCTET_STRING)[0], path, curve_known: true)
+          size = key_size(algorithm)
+          raise ArgumentError.new("the private key in #{path} is #{UNSUPPORTED}") if size == 0
+          return ec_key(content(rest, OCTET_STRING)[0], path, size)
         end
-        pem(text, "EC PRIVATE KEY").each { |der| return ec_key(der, path, curve_known: false) }
+        pem(text, "EC PRIVATE KEY").each { |der| return ec_key(der, path, 0) }
       rescue Malformed
         raise ArgumentError.new("malformed private key in #{path}")
       end
       raise ArgumentError.new("no private key without a passphrase in #{path}")
     end
 
-    # The ECPrivateKey of SEC 1. Alone, it must name its curve.
-    private def self.ec_key(der : Bytes, path : String, curve_known : Bool) : Bytes
+    # The ECPrivateKey of SEC 1. *size* are the bytes of a key on its curve, 0
+    # if what is around it did not tell: alone, it must name its curve.
+    private def self.ec_key(der : Bytes, path : String, size : Int32) : Bytes
       version, rest = content(content(der, SEQUENCE)[0], INTEGER)
       raise Malformed.new unless version == Bytes[1]
       key, rest = content(rest, OCTET_STRING)
       if !rest.empty? && rest[0] == PARAMETERS
-        curve_known = content(rest, PARAMETERS)[0] == CURVE
+        named = key_size(EC_KEY + content(rest, PARAMETERS)[0])
+        # Another curve than what is around it says
+        named = 0 unless size == 0 || named == size
+        size = named
       end
-      raise ArgumentError.new("the private key in #{path} is not an ECDSA key on P-256") unless curve_known
-      raise Malformed.new unless key.size == 32
+      raise ArgumentError.new("the private key in #{path} is #{UNSUPPORTED}") if size == 0
+      raise Malformed.new unless key.size == size
       key
     end
 
@@ -186,9 +208,10 @@ module Ciphr::SSHD
       # validity and the subject
       {INTEGER, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE}.each { |tag| fields = content(fields, tag)[1] }
       algorithm, key = content(content(fields, SEQUENCE)[0], SEQUENCE)
-      raise ArgumentError.new("the certificate in #{path} is not for an ECDSA key on P-256") unless algorithm == ALGORITHM
+      size = key_size(algorithm)
+      raise ArgumentError.new("the certificate in #{path} is not for an ECDSA key on P-256 or P-384") if size == 0
       bits = content(key, BIT_STRING)[0]
-      raise Malformed.new unless bits.size == 66 && bits[0] == 0
+      raise Malformed.new unless bits.size == 2 * size + 2 && bits[0] == 0
       bits + 1
     rescue Malformed
       raise ArgumentError.new("malformed certificate in #{path}")
