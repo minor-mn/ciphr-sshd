@@ -94,9 +94,26 @@ describe Ciphr::SSHD::Certificate do
       expect_raises(ArgumentError, "is not the private key of") { load("cert2.pem", "key1_sec1.pem") }
     end
 
+    it "reads a certificate and its key on P-384" do
+      certificate = load("cert_p384.pem", "key_p384.pem")
+      certificate.chain.size.should eq 1
+      certificate.key.size.should eq 48
+      certificate.private_key.should be_a(Ciphr::P384::PrivateKey)
+      load("cert_p384.pem", "key_p384_sec1.pem").should eq certificate
+      load("cert1.pem", "key1.pem").private_key.should be_a(Ciphr::P256::PrivateKey)
+
+      # As a server for TLS has it
+      parsed = Ciphr::TLS::Certificate.new(certificate.chain[0])
+      parsed.public_key.should eq certificate.private_key.public_key
+    end
+
+    it "refuses a key on the other curve than the certificate" do
+      expect_raises(ArgumentError, "is not the private key of") { load("cert1.pem", "key_p384.pem") }
+      expect_raises(ArgumentError, "is not the private key of") { load("cert_p384.pem", "key1.pem") }
+    end
+
     it "refuses other kinds of keys" do
-      expect_raises(ArgumentError, "not an ECDSA key on P-256") { load("cert1.pem", "key_p384.pem") }
-      expect_raises(ArgumentError, "not an ECDSA key on P-256") { load("cert1.pem", "key_rsa.pem") }
+      expect_raises(ArgumentError, "not an ECDSA key on P-256 or P-384") { load("cert1.pem", "key_rsa.pem") }
     end
 
     it "refuses files with something else" do
@@ -168,6 +185,17 @@ describe Ciphr::SSHD::Certificate do
           File.write(key, "-----BEGIN EC PRIVATE KEY-----\n#{Base64.strict_encode(der)}\n-----END EC PRIVATE KEY-----\n", perm: 0o600)
           expect_raises(ArgumentError, message) { Ciphr::SSHD::Certificate.load(certificate, key) }
         end
+        # With a key of another size than its curve, and with another curve
+        # than what is around it says
+        p384 = "06052b81040022".hexbytes
+        der = Slice.join({Bytes[0x30, 46, 2, 1, 1, 4, 32], Bytes.new(32, 1_u8), Bytes[0xa0, 7], p384})
+        File.write(key, "-----BEGIN EC PRIVATE KEY-----\n#{Base64.strict_encode(der)}\n-----END EC PRIVATE KEY-----\n", perm: 0o600)
+        expect_raises(ArgumentError, "malformed private key") { Ciphr::SSHD::Certificate.load(certificate, key) }
+        inner = Slice.join({Bytes[0x30, 62, 2, 1, 1, 4, 48], Bytes.new(48, 1_u8), Bytes[0xa0, 7], p384})
+        der = Slice.join({Bytes[0x30, 90, 2, 1, 0, 0x30, 19], "06072a8648ce3d0201".hexbytes, "06082a8648ce3d030107".hexbytes, Bytes[4, 64], inner})
+        File.write(key, "-----BEGIN PRIVATE KEY-----\n#{Base64.strict_encode(der)}\n-----END PRIVATE KEY-----\n", perm: 0o600)
+        expect_raises(ArgumentError, "not an ECDSA key on P-256 or P-384") { Ciphr::SSHD::Certificate.load(certificate, key) }
+
         # Without the name of the curve
         der = Slice.join({Bytes[0x30, 37, 2, 1, 1, 4, 32], Bytes.new(32, 1_u8)})
         File.write(key, "-----BEGIN EC PRIVATE KEY-----\n#{Base64.strict_encode(der)}\n-----END EC PRIVATE KEY-----\n", perm: 0o600)

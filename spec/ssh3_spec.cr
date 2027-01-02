@@ -481,6 +481,13 @@ describe Ciphr::SSHD::Server do
     chain, key = Ciphr::SSHD::Server.new(Ciphr::SSH::HostKey.generate).tls_identity(configured)
     chain.should eq(configured.chain)
     key.to_slice.should eq(configured.key)
+
+    # Also one with a key on P-384
+    configured = Ciphr::SSHD::Certificate.load("#{__DIR__}/fixtures/tls/cert_p384.pem", "#{__DIR__}/fixtures/tls/key_p384.pem")
+    chain, key = Ciphr::SSHD::Server.new(Ciphr::SSH::HostKey.generate).tls_identity(configured)
+    chain.should eq(configured.chain)
+    key.should be_a(Ciphr::P384::PrivateKey)
+    key.to_slice.should eq(configured.key)
   end
 
   it "needs the block for the keys before it serves HTTP/3" do

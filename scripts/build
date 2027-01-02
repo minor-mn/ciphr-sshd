@@ -1,0 +1,8 @@
+#!/bin/bash
+# Builds bin/ciphr-sshd in release mode.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+shards build --release --no-debug "$@"

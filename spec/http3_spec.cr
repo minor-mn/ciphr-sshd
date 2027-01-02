@@ -177,6 +177,20 @@ describe "Ciphr::SSHD::Server over HTTP/3" do
     end
   end
 
+  it "serves a configured certificate with a key on P-384" do
+    next unless Ciphr::AES128GCM.supported?
+    configured = Ciphr::SSHD::Certificate.load("#{__DIR__}/fixtures/tls/cert_p384.pem", "#{__DIR__}/fixtures/tls/key_p384.pem")
+    with_server(-> { configured }) do |_server, port|
+      within do
+        http = connect(port)
+        http.quic.peer_certificate.should eq(configured.chain[0])
+        Ciphr::TLS::Certificate.new(http.quic.peer_certificate).public_key.should be_a(Ciphr::P384::PublicKey)
+        log_in(http, port).status.should eq(200)
+        http.close
+      end
+    end
+  end
+
   it "keeps TCP whatever happens to HTTP/3" do
     next unless Ciphr::AES128GCM.supported?
     broken = true

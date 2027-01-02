@@ -17,7 +17,7 @@ module Ciphr::SSHD
     CERTIFICATE = ""
 
     # The path of the private key of `CERTIFICATE`, like privkey.pem: an ECDSA
-    # key on the curve P-256 without a passphrase. Set both or none.
+    # key on the curve P-256 or P-384 without a passphrase. Set both or none.
     CERTIFICATE_KEY = ""
 
     # Returns the configured certificate with its private key, for each new

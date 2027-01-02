@@ -116,8 +116,8 @@ module Ciphr::SSHD
     # key that is the same each time, so that clients can remember it.
     #
     # :nodoc:
-    def tls_identity(configured : Certificate = Certificate.none) : {Array(Bytes), P256::PrivateKey}
-      return {configured.chain, P256::PrivateKey.new(configured.key)} unless configured.empty?
+    def tls_identity(configured : Certificate = Certificate.none) : {Array(Bytes), TLS::PrivateKey}
+      return {configured.chain, configured.private_key} unless configured.empty?
       key = P256::PrivateKey.new(@host_key.to_slice)
       @self_signed = [TLS::Certificate.self_signed(key, [SELF_SIGNED_NAME])] if @self_signed.empty?
       {@self_signed, key}
@@ -201,7 +201,7 @@ module Ciphr::SSHD
       listen_http3(socket) { Certificate.none }
     end
 
-    private def identity(certificate : -> Certificate) : {Array(Bytes), P256::PrivateKey}
+    private def identity(certificate : -> Certificate) : {Array(Bytes), TLS::PrivateKey}
       tls_identity(certificate.call)
     rescue ex
       # Not for each packet of each client
